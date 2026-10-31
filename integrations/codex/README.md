@@ -150,6 +150,11 @@ to populate the same cards. It never writes synthetic hook events. Partial hooks
 are reconciled with local lifecycle records by session and turn identity: an
 explicit completion ends the matching turn even when its Stop hook is missing.
 The card retains hook tool summaries, child rows, and real permission requests.
+If a child is missing its SubagentStop hook, a verified child rollout can finish
+the existing child row using that child's own terminal record. Parent completion
+does not imply child completion; parent and child identities and turns must match.
+This prevents an already-finished child from indefinitely holding the normal
+completion sound.
 Successful turn receipts are retained across polling intervals, so a queued new
 turn cannot hide the previous completion from the shared sound player. Only turns
 observed at work can sound, using their actual start time and the same 30-second

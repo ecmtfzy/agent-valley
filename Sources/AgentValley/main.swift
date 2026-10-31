@@ -48,8 +48,9 @@ if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "codex-session-s
     let now = Date()
     var cards: [SessionCard] = []
     for _ in 0..<8 {
-        let local = reader.readCards(now: now, visibleFor: AgentStore.forgetAfter)
-        let observed = hooks.readCards(now: now, reconciling: local)
+        let snapshot = reader.readSnapshot(now: now, visibleFor: AgentStore.forgetAfter)
+        let local = snapshot.cards
+        let observed = hooks.readCards(now: now, reconciling: local, reconcilingChildren: snapshot.children)
         let fallback = local.filter { card in
             guard !hooks.observedSessionIDs.contains(card.id), let row = card.main else { return false }
             return row.status != .done || now.timeIntervalSince(row.info.lastActivity ?? .distantPast) < AgentStore.defaultVisibleFor

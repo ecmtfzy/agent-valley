@@ -25,6 +25,15 @@ final class CodexEventStore {
         var info = AgentInfo()
         var status: AgentStatus = .quiet
         var at: Date
+        /// Child turn IDs are independent of the parent's turn. Keep a short
+        /// retired list so delayed child callbacks cannot revive a replaced run.
+        var retiredChildTurns: [String] = []
+
+        mutating func retireChild(_ turn: String?) {
+            guard let turn, !retiredChildTurns.contains(turn) else { return }
+            retiredChildTurns.append(turn)
+            if retiredChildTurns.count > 32 { retiredChildTurns.removeFirst(retiredChildTurns.count - 32) }
+        }
 
         mutating func touch(_ date: Date) {
             at = max(at, date)
@@ -200,11 +209,14 @@ final class CodexEventStore {
     /// Reads a bounded amount per tick. Incomplete final lines wait for the next read; malformed
     /// records are skipped. Replacement or truncation starts a fresh view of that journal.
     func readCards(now: Date = Date(), visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
-                   reconciling local: [SessionCard] = []) -> [SessionCard] {
+                   reconciling local: [SessionCard] = [],
+                   reconcilingChildren children: [CodexChildState] = []) -> [SessionCard] {
         reconcile(local, now: now)
+        reconcileChildren(children, now: now)
         replayDeferred(now: now)
         read(now: now)
         reconcile(local, now: now)
+        reconcileChildren(children, now: now)
         replayDeferred(now: now)
         sessions = sessions.filter { now.timeIntervalSince($0.value.movedAt) < AgentStore.forgetAfter }
         return sessions.compactMap { id, session in
@@ -342,7 +354,18 @@ final class CodexEventStore {
             guard let id = event.agent else { return }
             if session.children[id] == nil, session.children.count >= Self.maxChildren { return }
             var row = session.children[id] ?? Row(at: event.at)
-            if row.status == .done, event.kind == "SubagentStart" { return }
+            if let turn = event.turn, row.retiredChildTurns.contains(turn) { return }
+            if let current = row.info.codexTurnID, let turn = event.turn, turn != current {
+                guard event.kind == "SubagentStart", event.at > row.at else { return }
+                row.retireChild(current)
+                row.info.turnStartedAt = event.at
+            } else if row.status == .done {
+                // Only an explicit, later new child turn can reopen a finished row.
+                if event.kind == "SubagentStart" { return }
+                if event.at < row.at { return }
+            }
+            if event.kind == "SubagentStop", event.at < (row.info.turnStartedAt ?? row.at) { return }
+            row.info.codexTurnID = event.turn ?? row.info.codexTurnID
             row.info.startedAt = row.info.startedAt ?? event.at
             row.info.turnStartedAt = row.info.turnStartedAt ?? event.at
             row.info.type = event.agentType ?? "general-purpose"
@@ -535,6 +558,48 @@ final class CodexEventStore {
                 session.main.info.turnEnded = false
             }
             sessions[id] = session
+        }
+    }
+
+    /// A rollout can finish only the exact child already introduced by a hook.
+    /// This updates neither parent state, permissions, nor any routing identity.
+    private func reconcileChildren(_ states: [CodexChildState], now: Date) {
+        for state in states.prefix(Self.maxSessions * Self.maxChildren) {
+            guard Self.isID(state.parentID), Self.isID(state.childID), Self.isID(state.turnID),
+                  state.parentID != state.childID,
+                  state.createdAt.timeIntervalSince1970.isFinite,
+                  state.activityAt.timeIntervalSince1970.isFinite,
+                  state.createdAt <= state.activityAt, state.activityAt <= now,
+                  now.timeIntervalSince(state.activityAt) < AgentStore.forgetAfter,
+                  state.startedAt.map({ $0.timeIntervalSince1970.isFinite && $0 >= state.createdAt && $0 <= state.activityAt }) ?? true,
+                  var session = sessions[state.parentID], !session.closed,
+                  var row = session.children[state.childID],
+                  !row.retiredChildTurns.contains(state.turnID) else { continue }
+            let current = row.info.codexTurnID
+            if current != state.turnID {
+                // Unknown or changed turns need an explicit newer task_started;
+                // an isolated old final in a tail cannot establish a new run.
+                let previousStart = current == nil ? row.at : (row.info.turnStartedAt ?? row.at)
+                guard let start = state.startedAt, start > previousStart,
+                      state.activityAt >= row.at else { continue }
+                row.retireChild(current)
+                row.info.turnStartedAt = start
+            } else {
+                guard state.activityAt >= row.at else { continue }
+                if row.status == .done && !state.finished { continue }
+            }
+            row.info.codexTurnID = state.turnID
+            if let start = state.startedAt { row.info.turnStartedAt = start }
+            if state.finished {
+                row.finish(at: state.activityAt)
+            } else {
+                row.touch(state.activityAt)
+                row.status = .working
+                row.info.turnEnded = false
+                row.info.asking = false
+            }
+            session.children[state.childID] = row
+            sessions[state.parentID] = session
         }
     }
 

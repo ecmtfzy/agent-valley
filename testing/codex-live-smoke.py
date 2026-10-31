@@ -15,7 +15,7 @@ from codex_test_toolchain import swift_toolchain
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/codex-prototype/live-smoke"
-TEST_CLASSES = ("CodexLiveRolloutsTests", "CodexLiveSessionsTests", "CodexStateSyncTests")
+TEST_CLASSES = ("CodexLiveRolloutsTests", "CodexLiveSessionsTests", "CodexStateSyncTests", "CodexChildStateTests")
 
 STUBS = r'''
 import Foundation
@@ -116,7 +116,7 @@ exit(failed == 0 ? 0 : 1)
     compiler, sdk, environment = swift_toolchain()
     binary = OUT / "live-smoke"
     sources = [ROOT / "Sources/AgentValley" / (name + ".swift")
-               for name in ("CodexTurnCompletion", "CodexEvents", "CodexLiveRollouts", "CodexLiveSessions", "CodexUsageReader", "SafeJSON")]
+               for name in ("CodexTurnCompletion", "CodexChildState", "CodexEvents", "CodexLiveRollouts", "CodexLiveSessions", "CodexUsageReader", "SafeJSON")]
     command = [compiler, "-sdk", sdk, "-module-cache-path", str(OUT / "module-cache")]
     command += [str(path) for path in sources]
     command += [str(OUT / name) for name in ("Stubs.swift", "Assertions.swift", "Tests.swift", "main.swift")]

@@ -136,4 +136,32 @@ final class CodexLiveSessionsTests: XCTestCase {
         jobs.run()
         XCTAssertTrue(cache.cards(now: epoch.addingTimeInterval(1), visibleFor: 60, excluding: []).isEmpty)
     }
+
+    func testChildLifecycleTravelsWithItsCompletedSnapshotAndExpires() {
+        let jobs = Jobs()
+        let parent = card("codex-parent", status: .done)
+        let child = CodexChildState(parentID: "parent", childID: "child", turnID: "child-turn",
+                                    createdAt: epoch.addingTimeInterval(-50), startedAt: epoch.addingTimeInterval(-40),
+                                    activityAt: epoch, finished: true)
+        var next = CodexLiveRollouts.Snapshot(cards: [parent], children: [child])
+        let cache = CodexLiveSessions(readSnapshot: { _, _, _ in next }, schedule: jobs.add)
+        XCTAssertTrue(cache.snapshot(now: epoch, visibleFor: 60, excluding: []).children.isEmpty)
+        jobs.run()
+        let first = cache.snapshot(now: epoch.addingTimeInterval(1), visibleFor: 60, excluding: [])
+        XCTAssertEqual(first.cards.map(\.id), [parent.id])
+        XCTAssertEqual(first.children, [child])
+        // Hiding finished cards cannot remove evidence needed to settle their hook children.
+        let hidden = cache.snapshot(now: epoch.addingTimeInterval(2), visibleFor: 0, excluding: [])
+        XCTAssertTrue(hidden.cards.isEmpty)
+        XCTAssertEqual(hidden.children, [child])
+        XCTAssertTrue(cache.snapshot(now: epoch.addingTimeInterval(2), visibleFor: 60,
+                                     excluding: [parent.id]).children.isEmpty)
+        XCTAssertTrue(cache.snapshot(now: epoch.addingTimeInterval(AgentStore.forgetAfter),
+                                     visibleFor: 60, excluding: []).children.isEmpty)
+        next = .init(cards: [], children: [])
+        jobs.run()
+        let empty = cache.snapshot(now: epoch.addingTimeInterval(3), visibleFor: 60, excluding: [])
+        XCTAssertTrue(empty.cards.isEmpty)
+        XCTAssertTrue(empty.children.isEmpty)
+    }
 }

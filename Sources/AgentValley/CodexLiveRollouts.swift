@@ -10,6 +10,11 @@ final class CodexLiveRollouts {
     static let tailBytes = 1024 * 1024
     static let discoveryInterval: TimeInterval = 10
 
+    struct Snapshot {
+        let cards: [SessionCard]
+        let children: [CodexChildState]
+    }
+
     private struct Entry {
         var device: UInt64 = 0
         var inode: UInt64 = 0
@@ -28,6 +33,9 @@ final class CodexLiveRollouts {
         var turn: String?
         var retired: [String] = []
         var createdAt: Date?
+        var parentID: String?
+        var explicitTurnStart: Date?
+        var inheritedPrefix = false
 
         mutating func retire(_ id: String?) {
             guard let id, !retired.contains(id) else { return }
@@ -61,6 +69,11 @@ final class CodexLiveRollouts {
 
     func readCards(now: Date = Date(), visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
                    excluding: Set<String> = []) -> [SessionCard] {
+        readSnapshot(now: now, visibleFor: visibleFor, excluding: excluding).cards
+    }
+
+    func readSnapshot(now: Date = Date(), visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
+                      excluding: Set<String> = []) -> Snapshot {
         if now < lastDiscovery || now.timeIntervalSince(lastDiscovery) >= Self.discoveryInterval {
             let snapshot = discovery.snapshot()
             sources = snapshot.sources.filter {
@@ -92,13 +105,12 @@ final class CodexLiveRollouts {
             var entry = entries[source.id] ?? Entry()
             if budget > 0 {
                 read(source, modified: modified, entry: &entry, now: now, budget: &budget)
-                entry.readTick = tick
             }
             entries[source.id] = entry
         }
         lastReadBytes = Self.maxReadBytes - budget
-        return candidates.compactMap { source, _ in
-            guard let entry = entries[source.id], entry.verified, !entry.rejected,
+        let cards: [SessionCard] = candidates.compactMap { source, _ in
+            guard let entry = entries[source.id], entry.verified, !entry.rejected, entry.parentID == nil,
                   let at = entry.info.lastActivity ?? entry.createdAt,
                   now.timeIntervalSince(at) < AgentStore.forgetAfter,
                   entry.status != .done || now.timeIntervalSince(at) < max(0, visibleFor) else { return nil }
@@ -114,6 +126,20 @@ final class CodexLiveRollouts {
                                main: row, agents: [], startedAt: info.startedAt ?? at,
                                title: info.title, repo: project).asShown
         }.sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
+        let children: [CodexChildState] = candidates.compactMap { source, _ in
+            guard let entry = entries[source.id], entry.verified, !entry.rejected,
+                  let parent = entry.parentID, let turn = entry.turn, let created = entry.createdAt,
+                  let activity = entry.info.lastActivity, now.timeIntervalSince(activity) < AgentStore.forgetAfter,
+                  entry.status == .working || entry.status == .done,
+                  // A later task_started may still be beyond this tick's read budget.
+                  // Do not publish an intermediate terminal before reaching the observed EOF.
+                  entry.status != .done || (entry.readTick == tick && entry.offset >= entry.observedSize
+                      && !entry.skippingLine && !entry.waitingForAppend) else { return nil }
+            return CodexChildState(parentID: parent, childID: source.id, turnID: turn,
+                                   createdAt: created, startedAt: entry.explicitTurnStart,
+                                   activityAt: activity, finished: entry.status == .done)
+        }
+        return Snapshot(cards: cards, children: children)
     }
 
     /// Recheck every parent on cached paths: O_NOFOLLOW alone protects only the final name.
@@ -146,6 +172,7 @@ final class CodexLiveRollouts {
             || (entry.bootstrapped && size == entry.offset && modified != entry.modified) {
             entry = Entry(device: device, inode: inode)
         }
+        entry.readTick = tick
         if entry.waitingForAppend, entry.observedSize == size, entry.modified == modified { return }
         entry.waitingForAppend = false
         entry.observedSize = size
@@ -162,12 +189,10 @@ final class CodexLiveRollouts {
                           let object = SafeJSON.object(Data(header[..<end])), object["type"] as? String == "session_meta",
                           let payload = object["payload"] as? [String: Any],
                           CodexUsageReader.sessionID(payload["id"] as? String) == source.id,
-                          let origin = payload["source"] as? String,
-                          ["cli", "vscode", "exec", "appserver"].contains(origin.lowercased()),
-                          payload["parent_thread_id"] == nil || payload["parent_thread_id"] is NSNull,
-                          payload["parentThreadId"] == nil || payload["parentThreadId"] is NSNull else {
+                          let origin = Self.origin(payload, childID: source.id) else {
                         entry.rejected = true; return
                     }
+                    entry.parentID = origin.parentID
                     entry.verified = true
                     entry.headerEnd = UInt64(end + 1)
                     entry.info.type = "main"
@@ -237,13 +262,31 @@ final class CodexLiveRollouts {
               let payload = object["payload"] as? [String: Any],
               let timestamp = Self.date(object["timestamp"]), timestamp <= now.addingTimeInterval(300),
               entry.createdAt.map({ timestamp >= $0 }) ?? true else { return }
-        if type == "session_meta" { entry.rejected = true; return } // A different embedded stream is not this file.
+        if type == "session_meta" {
+            // Spawned rollouts can embed their parent's context before their own
+            // turn. The verified parent is the only permitted embedded identity.
+            if let parent = entry.parentID, entry.explicitTurnStart == nil,
+               CodexUsageReader.sessionID(payload["id"] as? String) == parent {
+                entry.inheritedPrefix = true
+            } else { entry.rejected = true }
+            return
+        }
         let at = min(timestamp, now)
         if let thread = payload["thread_id"] {
             guard let thread = thread as? String, CodexUsageReader.sessionID(thread) == source.id else { return }
         }
         let turn = Self.identifier(payload["turn_id"])
         if let raw = payload["turn_id"], !(raw is NSNull), turn == nil { return }
+        let event = type == "event_msg" ? payload["type"] as? String : nil
+        if entry.inheritedPrefix {
+            // Inherited lines are re-timestamped at spawn. Their original turn
+            // start and root identity distinguish them from the child's own work.
+            guard event == "task_started", let turn,
+                  let root = Self.identifier(payload["root_turn_id"]), root != turn,
+                  let started = payload["started_at"] as? Double, started.isFinite,
+                  let created = entry.createdAt, started >= floor(created.timeIntervalSince1970) else { return }
+            entry.inheritedPrefix = false
+        }
         if let turn, entry.retired.contains(turn) { return }
         if type == "turn_context" {
             if let turn, let current = entry.turn, turn != current { return }
@@ -255,12 +298,12 @@ final class CodexLiveRollouts {
             }
             return // Context and token accounting cannot make a finished turn active again.
         }
-        let event = type == "event_msg" ? payload["type"] as? String : nil
         if event == "task_started" {
             guard let turn, entry.info.lastActivity.map({ at >= $0 }) ?? true else { return }
             if entry.turn != turn { entry.retire(entry.turn) }
             entry.turn = turn
             entry.info.turnStartedAt = at
+            entry.explicitTurnStart = at
             entry.info.openTools = []
             entry.info.lastStep = ""
             entry.info.lastStepAsRun = ""
@@ -349,6 +392,27 @@ final class CodexLiveRollouts {
     }
 
     private static func date(_ value: Any?) -> Date? { (value as? String).flatMap(TranscriptReader.date(from:)) }
+
+    private struct Origin { let parentID: String? }
+
+    /// Only the known thread-spawn shape can name a child. Optional top-level
+    /// parent aliases must agree; malformed or ambiguous provenance is rejected.
+    private static func origin(_ payload: [String: Any], childID: String) -> Origin? {
+        let aliases = ["parent_thread_id", "parentThreadId"].compactMap { key -> Any? in
+            guard let value = payload[key], !(value is NSNull) else { return nil }
+            return value
+        }
+        if let source = payload["source"] as? String {
+            guard ["cli", "vscode", "exec", "appserver"].contains(source.lowercased()), aliases.isEmpty else { return nil }
+            return Origin(parentID: nil)
+        }
+        guard let source = payload["source"] as? [String: Any],
+              let subagent = source["subagent"] as? [String: Any],
+              let spawn = subagent["thread_spawn"] as? [String: Any],
+              let parent = CodexUsageReader.sessionID(spawn["parent_thread_id"] as? String), parent != childID,
+              aliases.allSatisfy({ CodexUsageReader.sessionID($0 as? String) == parent }) else { return nil }
+        return Origin(parentID: parent)
+    }
     private static func text(_ value: Any?, limit: Int) -> String? {
         guard let value = value as? String, !value.isEmpty else { return nil }
         return TranscriptReader.clipped(value, limit: limit)

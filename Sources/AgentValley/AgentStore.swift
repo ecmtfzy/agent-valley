@@ -1024,8 +1024,10 @@ final class AgentStore: ObservableObject {
                     running: keepsRecords ? runningSince : nil)
         // Keep terminal rollout evidence beyond display retention: a partial hook stream
         // must not bring a finished card back after its idle row has been hidden.
-        let local = codexRollouts?.cards(now: now, visibleFor: Self.forgetAfter, excluding: []) ?? []
-        let hookCards = codexEvents?.readCards(now: now, visibleFor: visibleFor, reconciling: local) ?? []
+        let snapshot = codexRollouts?.snapshot(now: now, visibleFor: Self.forgetAfter, excluding: [])
+        let local = snapshot?.cards ?? []
+        let hookCards = codexEvents?.readCards(now: now, visibleFor: visibleFor, reconciling: local,
+                                              reconcilingChildren: snapshot?.children ?? []) ?? []
         codexHookCardIDs = Set(hookCards.map(\.id))
         let codex = codexRuntime.adjust(
             cards: hookCards,

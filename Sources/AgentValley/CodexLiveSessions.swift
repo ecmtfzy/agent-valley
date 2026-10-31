@@ -4,26 +4,35 @@ import Foundation
 /// Only one refresh may run at a time; callers receive the last finished snapshot.
 final class CodexLiveSessions {
     private let lock = NSLock()
-    private var snapshot: [SessionCard] = []
+    private var cached = CodexLiveRollouts.Snapshot(cards: [], children: [])
     private var refreshing = false
-    private let read: (Date, TimeInterval, Set<String>) -> [SessionCard]
+    private let read: (Date, TimeInterval, Set<String>) -> CodexLiveRollouts.Snapshot
     private let schedule: (@escaping () -> Void) -> Void
 
     convenience init(reader: CodexLiveRollouts) {
         let worker = DispatchQueue(label: "agent-valley.codex-live-rollouts", qos: .utility)
-        self.init(read: { reader.readCards(now: $0, visibleFor: $1, excluding: $2) },
+        self.init(readSnapshot: { reader.readSnapshot(now: $0, visibleFor: $1, excluding: $2) },
                   schedule: { worker.async(execute: $0) })
     }
 
-    init(read: @escaping (Date, TimeInterval, Set<String>) -> [SessionCard],
+    convenience init(read: @escaping (Date, TimeInterval, Set<String>) -> [SessionCard],
+                     schedule: @escaping (@escaping () -> Void) -> Void) {
+        self.init(readSnapshot: { .init(cards: read($0, $1, $2), children: []) }, schedule: schedule)
+    }
+
+    init(readSnapshot: @escaping (Date, TimeInterval, Set<String>) -> CodexLiveRollouts.Snapshot,
          schedule: @escaping (@escaping () -> Void) -> Void) {
-        self.read = read
+        self.read = readSnapshot
         self.schedule = schedule
     }
 
     func cards(now: Date, visibleFor: TimeInterval, excluding: Set<String>) -> [SessionCard] {
+        snapshot(now: now, visibleFor: visibleFor, excluding: excluding).cards
+    }
+
+    func snapshot(now: Date, visibleFor: TimeInterval, excluding: Set<String>) -> CodexLiveRollouts.Snapshot {
         lock.lock()
-        let cached = snapshot
+        let previous = cached
         let shouldRefresh = !refreshing
         if shouldRefresh { refreshing = true }
         lock.unlock()
@@ -33,7 +42,7 @@ final class CodexLiveSessions {
                 guard let self else { return }
                 let updated = self.read(now, visibleFor, excluding)
                 self.lock.lock()
-                self.snapshot = updated
+                self.cached = updated
                 self.refreshing = false
                 self.lock.unlock()
             }
@@ -41,7 +50,7 @@ final class CodexLiveSessions {
 
         // Hooks may arrive while a read is running. Apply current exclusions and age
         // the cached rows here, so a slow read cannot duplicate or keep a stale card alive.
-        return cached.compactMap { original in
+        let cards = previous.cards.compactMap { original -> SessionCard? in
             guard !excluding.contains(original.id), let row = original.main,
                   let activity = row.info.lastActivity,
                   now.timeIntervalSince(activity) < AgentStore.forgetAfter,
@@ -54,5 +63,12 @@ final class CodexLiveSessions {
                                  calledBusy: row.calledBusy)
             return card.asShown
         }
+        // Keep lifecycle evidence for the same bounded lifetime as hook reconciliation,
+        // independent of the shorter period for displaying finished rows.
+        let children = previous.children.filter {
+            !excluding.contains("codex-" + $0.parentID) && !excluding.contains("codex-" + $0.childID)
+                && $0.activityAt <= now && now.timeIntervalSince($0.activityAt) < AgentStore.forgetAfter
+        }
+        return .init(cards: cards, children: children)
     }
 }
