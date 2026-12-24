@@ -156,6 +156,57 @@ final class PlanLimitsClientTests: XCTestCase {
         XCTAssertEqual(client.login, .api)
     }
 
+    func testCodexTimeoutUsesOnlyRecentNewerMeasurementsUntilAnAccountReply() {
+        source.provider = .codex
+        let usage = PlanLimits(week: PlanLimit(usedPercent: 44, resetsAt: clock.addingTimeInterval(1000)),
+                               provider: .codex)
+        let observed = clock.addingTimeInterval(-10)
+        client.recordSessionLimits(usage, at: observed)
+        client.setEnabled(true)
+        source.answer(nil, because: .noAnswer)
+        XCTAssertEqual(client.display, .unavailable(.noAnswer))
+        client.recordSessionLimits(usage, at: observed)
+        client.recordSessionLimits(usage, at: observed.addingTimeInterval(-1))
+        client.recordSessionLimits(usage, at: clock.addingTimeInterval(1))
+        XCTAssertEqual(client.display, .limits(usage, asOf: observed))
+        XCTAssertFalse(client.display.knowsAvailability(now: clock))
+        clock.addTimeInterval(891)
+        XCTAssertEqual(client.display, .unavailable(.noAnswer))
+        client.recordSessionLimits(usage, at: clock)
+        XCTAssertEqual(client.display, .limits(usage, asOf: clock))
+        clock.addTimeInterval(110)
+        XCTAssertEqual(client.display, .unavailable(.noAnswer))
+        let live = PlanLimits(week: PlanLimit(usedPercent: 50, resetsAt: nil), provider: .codex)
+        client.tick()
+        source.answer(live)
+        let fetched = clock
+        clock.addTimeInterval(5)
+        client.recordSessionLimits(usage, at: observed)
+        XCTAssertEqual(client.display, .limits(live, asOf: nil))
+        client.tick()
+        source.answer(nil, because: .noAnswer)
+        XCTAssertEqual(client.display, .limits(live, asOf: fetched))
+        client.setEnabled(false)
+        XCTAssertEqual(client.display, .off)
+    }
+
+    func testCodexSessionLimitsNeverReplaceAnAccountRejectionOrClaudeData() {
+        let usage = PlanLimits(week: PlanLimit(usedPercent: 44, resetsAt: clock.addingTimeInterval(500)),
+                               provider: .codex)
+        client.setEnabled(true)
+        source.answer(nil, because: .noAnswer)
+        client.recordSessionLimits(usage, at: clock)
+        XCTAssertEqual(client.display, .unavailable(.noAnswer))
+        source.provider = .codex
+        client.tick()
+        client.recordSessionLimits(usage, at: clock)
+        source.answer(nil, because: .noLogin)
+        XCTAssertEqual(client.display, .unavailable(.noLogin))
+        client.tick()
+        source.answer(nil, because: .noAnswer)
+        XCTAssertEqual(client.display, .unavailable(.noAnswer))
+    }
+
     func testCodexSessionsCannotChangeClaudeBillingOrTodaysSpend() {
         client.record(session: "claude-session", login: .api)
         client.record(session: "codex-session", login: .plan)

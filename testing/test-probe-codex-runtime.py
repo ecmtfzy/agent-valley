@@ -244,6 +244,11 @@ class ProbeRoutingTests(unittest.TestCase):
 
 
 class ProbeCleanupTests(unittest.TestCase):
+    # The probe and its fake CLI each start /usr/bin/python3. A 0.1-second
+    # request budget can expire before the simulator writes its PID at all.
+    # Keep timeout cases short, but let them actually reach the cleanup path.
+    fixture_timeout = 1.0
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='agentvalley-probe-test-')
         self.root = Path(self.directory.name)
@@ -292,10 +297,12 @@ while True:
         self.proxy_pid = None
 
     def test_timeout_kills_and_reaps_a_proxy_that_ignores_term(self):
-        self.start(0.1)
+        began = time.monotonic()
+        self.start(self.fixture_timeout)
         output, _ = self.process.communicate(timeout=2)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
+        self.assertLess(time.monotonic() - began, self.fixture_timeout + 1.0)
         self.assert_proxy_reaped()
 
     def test_sigterm_unwinds_and_reaps_proxy_within_outer_cleanup_window(self):
@@ -309,11 +316,14 @@ while True:
         self.assert_proxy_reaped()
 
     def test_limits_timeout_reaps_owned_proxy(self):
-        self.start(0.1, limits=True)
+        began = time.monotonic()
+        self.start(self.fixture_timeout, limits=True)
         output, _ = self.process.communicate(timeout=2)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
         self.assertNotIn(b'thread_id', output)
+        self.assertIs(json.loads(output)['timedOut'], True)
+        self.assertLess(time.monotonic() - began, self.fixture_timeout + 1.0)
         self.assert_proxy_reaped()
 
     def test_limits_sigterm_reaps_owned_proxy(self):
@@ -383,11 +393,11 @@ for line in sys.stdin:
     def test_fallback_timeout_reaps_process_within_shared_budget(self):
         began = time.monotonic()
         with patch.dict(os.environ, {'AGENTVALLEY_PROBE_TEST_HANG': '1'}):
-            self.start(0.3, limits=True)
+            self.start(self.fixture_timeout, limits=True)
         output, _ = self.process.communicate(timeout=2)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
-        self.assertLess(time.monotonic() - began, 1.2)
+        self.assertLess(time.monotonic() - began, self.fixture_timeout + 1.0)
         self.assert_proxy_reaped()
 
     def test_fallback_sigterm_reaps_owned_process(self):

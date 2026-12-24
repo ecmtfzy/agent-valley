@@ -28,6 +28,10 @@ class ProbeError(Exception):
     pass
 
 
+class ProbeTimeout(ProbeError):
+    pass
+
+
 def clean_rate_limits(result):
     """Return only the Codex quota fields used by the shared usage interface.
 
@@ -144,7 +148,7 @@ class RuntimeProbe:
         while len(self.buffer) < count:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.selector.select(remaining):
-                raise ProbeError('Timed out reading the existing-daemon proxy')
+                raise ProbeTimeout('Timed out reading the existing-daemon proxy')
             data = os.read(self.process.stdout.fileno(), 65536)
             if not data:
                 raise ProbeError('The existing-daemon proxy connection closed')
@@ -379,6 +383,8 @@ def main():
         return 0
     except (ProbeError, OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
         result = {'error': str(error)}
+        if args.limits and isinstance(error, ProbeTimeout):
+            result['timedOut'] = True
         if not args.limits:
             result['thread_id'] = args.thread_id
         print(json.dumps(result), flush=True)

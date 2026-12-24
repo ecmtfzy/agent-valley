@@ -268,6 +268,13 @@ The helper retains only the Codex bucket, usage percentages, window durations,
 reset timestamps and the minimal availability metadata; account identifiers,
 credit balances and reset-credit details are discarded.
 
+If the account read times out, the panel can show the most recent Codex
+measurement from a verified OpenAI session already monitored on this Mac.
+The existing rollout reader forwards only the quota fields of root session
+token-count events. No extra scan or file cache is needed. These numbers are
+marked with their age, expire after 15 minutes or at the window reset, and
+never imply a block or a recovery. A successful account read takes priority.
+
 `rateLimitsByLimitId.codex` is authoritative when a map is present; an empty or
 unrecognized map never falls back to a different legacy bucket. Windows are
 mapped by their durations: 300 minutes to 5h and 10080 minutes to 7d. Primary
@@ -288,11 +295,11 @@ permission status also resets the availability-sound baseline rather than
 announcing a recovery. Global exhausted scenes are suppressed for mixed-provider
 sessions, since one account cannot describe every agent.
 
-The collapsed bar uses concentric quota rings: Claude stays on the outside and
-Codex on the inside, including with mixed sessions or no active sessions. Each
-account uses its 5-hour window when available, otherwise its weekly window; the
-tooltip and accessibility label name the account, ring position, window and
-percentage. Missing or disabled account data hides only that account's ring.
+The collapsed bar uses the Claude weekly window on the outside and Codex on
+the inside, including with mixed sessions or no active sessions. Codex uses
+its 5-hour window when available, otherwise its weekly window. The tooltip and
+accessibility label name the account, ring position, window and percentage.
+An enabled ring with missing data shows a dashed outline.
 The existing longest-wait reminder still takes priority over the rings.
 
 ## Verification

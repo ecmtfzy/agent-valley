@@ -46,6 +46,28 @@ final class CodexLiveRolloutsTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: epoch.addingTimeInterval(at)], ofItemAtPath: file.path)
     }
 
+    func testOnlyVerifiedRootCodexAccountingCanSupplyQuotaWithoutReopeningATurn() throws {
+        let rates: [String: Any] = ["limit_id": "codex", "primary": ["used_percent": 44]]
+        let usage = try line("event_msg", ["type": "token_count", "rate_limits": rates], at: 3)
+        let header = try line("session_meta", ["id": id, "source": "vscode", "model_provider": "openai"])
+        let body = try header + event("task_started", at: 1) + event("task_complete", at: 2) + usage
+            + line("event_msg", ["type": "token_count", "rate_limits": ["limit_id": "other"]], at: 4)
+            + line("event_msg", ["type": "token_count", "rate_limits": rates], at: 30)
+        let (_, _, reader) = try fixture(body)
+        var dates: [Date] = []
+        reader.onRateLimits = { date, _ in dates.append(date) }
+        let now = epoch.addingTimeInterval(5)
+        let card = try XCTUnwrap(reader.readCards(now: now).first)
+        XCTAssertEqual(card.main?.status, .done)
+        XCTAssertEqual(card.main?.info.lastActivity, epoch.addingTimeInterval(2))
+        _ = reader.readCards(now: now)
+        XCTAssertEqual(dates, [epoch.addingTimeInterval(3)])
+        let (_, _, other) = try fixture(meta() + usage)
+        other.onRateLimits = { date, _ in dates.append(date) }
+        _ = other.readCards(now: now)
+        XCTAssertEqual(dates.count, 1)
+    }
+
     func testIndexedRootWithoutHooksGetsModelWorkingAndDoneWithoutPrivateToolText() throws {
         let body = try meta() + event("task_started")
             + line("turn_context", ["turn_id": "turn-1", "model": "gpt-6-astra", "cwd": "/tmp/project/child"])

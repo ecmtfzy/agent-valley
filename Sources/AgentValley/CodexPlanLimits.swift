@@ -16,6 +16,24 @@ enum CodexPlanLimitsReader {
 
     static func parse(_ data: Data) -> PlanLimits? { read(data)?.limits }
 
+    /// A token-count event is a measurement, never proof of permission or exhaustion.
+    static func sessionMeasurement(_ rates: [String: Any], at date: Date) -> PlanLimits? {
+        guard rates["limit_id"] as? String == "codex" else { return nil }
+        var limits = PlanLimits(provider: .codex)
+        for key in ["primary", "secondary"] {
+            guard let window = rates[key] as? [String: Any],
+                  let minutes = integer(window["window_minutes"], range: 1...10_080),
+                  minutes == 300 || minutes == 10_080,
+                  let used = number(window["used_percent"], range: 0...100_000),
+                  let seconds = integer(window["resets_at"], range: 0...253_402_300_799) else { continue }
+            let reset = Date(timeIntervalSince1970: seconds)
+            guard reset > date, reset.timeIntervalSince(date) <= Double(minutes * 60 + 60) else { continue }
+            let limit = PlanLimit(usedPercent: used, resetsAt: reset)
+            if minutes == 300 { limits.fiveHour = limit } else { limits.week = limit }
+        }
+        return limits.fiveHour != nil || limits.week != nil ? limits : nil
+    }
+
     static func read(_ data: Data) -> Snapshot? {
         guard data.count <= CodexLimitsSource.maximumOutputBytes,
               let object = SafeJSON.object(data) else { return nil }
@@ -198,8 +216,9 @@ final class CodexLimitsSource: PlanLimitsSource {
         guard !flight.isCancelled else { return .failure(.offline) }
         drain()
         guard !badOutput else { return .failure(.unreadable) }
-        guard !process.isRunning, process.terminationReason == .exit, process.terminationStatus == 0 else {
-            return .failure(.offline)
+        guard !process.isRunning, process.terminationReason == .exit else { return .failure(.offline) }
+        if process.terminationStatus != 0 {
+            return .failure(SafeJSON.object(bytes)?["timedOut"] as? Bool == true ? .noAnswer : .offline)
         }
         return CodexPlanLimitsReader.parse(bytes).map(Result.success) ?? .failure(.unreadable)
     }

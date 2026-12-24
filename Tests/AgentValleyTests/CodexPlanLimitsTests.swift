@@ -17,6 +17,26 @@ final class CodexPlanLimitsTests: XCTestCase {
                   "ordinaryUsageAllowed": ordinary])
     }
 
+    func testSessionWindowsAreStrictAndNeverGrantOrDenyUsage() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let week: [String: Any] = ["used_percent": 44.0, "window_minutes": 10_080, "resets_at": 1_800_050_000]
+        var input: [String: Any] = ["limit_id": "codex", "primary": week, "ordinaryUsageAllowed": true,
+                                    "secondary": ["used_percent": 100, "window_minutes": 300,
+                                                  "resets_at": 1_800_001_000]]
+        let limits = try XCTUnwrap(CodexPlanLimitsReader.sessionMeasurement(input, at: date))
+        XCTAssertEqual(limits.week?.usedPercent, 44)
+        XCTAssertEqual(limits.fiveHour?.usedPercent, 100)
+        XCTAssertNil(limits.ordinaryUsageAllowed)
+        XCTAssertNil(limits.runOut(now: date))
+        input["limit_id"] = "other"
+        XCTAssertNil(CodexPlanLimitsReader.sessionMeasurement(input, at: date))
+        for invalid in [["used_percent": true], ["used_percent": -1], ["window_minutes": 42],
+                        ["resets_at": 1_800_000_000], ["resets_at": 1_900_000_000]] as [[String: Any]] {
+            let broken = week.merging(invalid) { _, new in new }
+            XCTAssertNil(CodexPlanLimitsReader.sessionMeasurement(["limit_id": "codex", "primary": broken], at: date))
+        }
+    }
+
     func testWindowsAreMappedByDurationRatherThanPosition() throws {
         let snapshot = try XCTUnwrap(CodexPlanLimitsReader.read(reply(window(4, minutes: 10_080), secondary: window(35))))
         XCTAssertEqual(snapshot.limits.fiveHour?.usedPercent, 35)
@@ -209,6 +229,7 @@ final class CodexPlanLimitsTests: XCTestCase {
 
     func testFailedOrMalformedHelperNeverBecomesAZeroQuota() throws {
         for (script, expected) in [("raise SystemExit(1)", LimitsFailure.offline),
+                                   (#"print('{"timedOut":true}'); raise SystemExit(1)"#, LimitsFailure.noAnswer),
                                    ("print('{}')", LimitsFailure.unreadable)] {
             let fixture = try Fixture(script: script)
             defer { fixture.remove() }

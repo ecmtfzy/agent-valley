@@ -443,6 +443,27 @@ final class PlanLimitsClient: ObservableObject {
     @Published private(set) var enabled = false
     /// Why the latest fetch brought no numbers, or nil when it did or none has finished yet.
     @Published private(set) var failure: LimitsFailure?
+    @Published private var sessionLimits: (value: PlanLimits, date: Date)?
+
+    /// Keep only a newer measurement in memory. The account query stays authoritative.
+    func recordSessionLimits(_ value: PlanLimits, at date: Date) {
+        guard enabled, source.provider == .codex, value.provider == .codex,
+              value.ordinaryUsageAllowed == nil,
+              date > (fetchedAt ?? .distantPast), date > (sessionLimits?.date ?? .distantPast),
+              (0...Self.keepLastFor).contains(now().timeIntervalSince(date)) else { return }
+        sessionLimits = (value, date)
+    }
+
+    private func recentSessionDisplay() -> Display? {
+        guard failure == .noAnswer, let sample = sessionLimits else { return nil }
+        let time = now()
+        guard (0...Self.keepLastFor).contains(time.timeIntervalSince(sample.date)) else { return nil }
+        var value = sample.value
+        if (value.week?.resetsAt ?? .distantPast) <= time { value.week = nil }
+        if (value.fiveHour?.resetsAt ?? .distantPast) <= time { value.fiveHour = nil }
+        guard value.week != nil || value.fiveHour != nil else { return nil }
+        return .limits(value, asOf: sample.date)
+    }
     /// Sessions in the order they started, and how each pays as its hook saw it: nil when the
     /// hook could not tell, which leaves it to the Keychain.
     // ponytail: never pruned and not kept across launches; a few dozen a day. Prune by `live` if it ever matters.
@@ -528,6 +549,7 @@ final class PlanLimitsClient: ObservableObject {
             let cost = self.spend(login)
             return .payPerUse(PayPerUse(via: login.badge, spentToday: cost?.dollars, unpriced: cost?.unpriced ?? false))
         }
+        if let recent = recentSessionDisplay() { return recent }
         if let limits { return .limits(limits, asOf: failure == nil ? nil : fetchedAt) }
         return failure.map(Display.unavailable) ?? .loading
     }
@@ -612,6 +634,7 @@ final class PlanLimitsClient: ObservableObject {
             resetRetries()
             resetResumeCheck()
             abandonFlight()
+            sessionLimits = nil
             limits = nil
             failure = nil
             fetchedAt = nil
@@ -703,6 +726,7 @@ final class PlanLimitsClient: ObservableObject {
         if result != nil { fetchedAt = time }
         var reason: LimitsFailure?
         if case .failure(let why) = outcome { reason = why }
+        if reason != .noAnswer, sessionLimits != nil { sessionLimits = nil }
         if failure != reason { failure = reason }
         if let reason {
             if checkAfterFlight {

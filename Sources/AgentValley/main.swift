@@ -65,16 +65,24 @@ if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "codex-session-s
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = Settings()
-    private let store = AgentStore(roster: CrewSetup.folder(FileManager.default.homeDirectoryForCurrentUser)
+    private lazy var store: AgentStore = {
+        let rollouts = CodexLiveRollouts.configured()
+        rollouts?.onRateLimits = { [codexLimits] at, rates in
+            guard Date().timeIntervalSince(at) <= PlanLimitsClient.keepLastFor,
+                  let value = CodexPlanLimitsReader.sessionMeasurement(rates, at: at) else { return }
+            DispatchQueue.main.async { codexLimits.recordSessionLimits(value, at: at) }
+        }
+        return AgentStore(roster: CrewSetup.folder(FileManager.default.homeDirectoryForCurrentUser)
         .appendingPathComponent(CrewSetup.rosterName),
         codexEvents: CodexEventStore.configuredJournal(),
-        codexRollouts: CodexLiveRollouts.configured(),
+        codexRollouts: rollouts,
         library: {
             do { return try LibraryStore() } catch {
                 NSLog("AgentValley: the library would not open: \(error)")
                 return nil
             }
         }())
+    }()
     private let limits = PlanLimitsClient()
     private let codexLimits = PlanLimitsClient(source: CodexLimitsSource())
     private let answers = AnswerStore()

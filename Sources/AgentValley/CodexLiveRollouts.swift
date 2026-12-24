@@ -5,8 +5,11 @@ import Darwin
 import Foundation
 
 /// Read-only fallback for indexed desktop sessions whose execution host emits no hooks.
-/// Keeps lifecycle/tool names and context only; never makes an approval or message route.
+/// Keeps lifecycle/tool names and context. Forwards quota measurements separately.
+/// Never makes an approval or message route.
 final class CodexLiveRollouts {
+    /// Set before starting the reader. Runs on the rollout queue, never on the UI thread.
+    var onRateLimits: ((Date, [String: Any]) -> Void)?
     static let maxCandidates = 128
     static let maxReadBytes = 4 * 1024 * 1024
     static let maxLineBytes = 1024 * 1024
@@ -39,6 +42,7 @@ final class CodexLiveRollouts {
         var parentID: String?
         var explicitTurnStart: Date?
         var inheritedPrefix = false
+        var acceptsUsage = false
 
         mutating func retire(_ id: String?) {
             guard let id, !retired.contains(id) else { return }
@@ -196,6 +200,8 @@ final class CodexLiveRollouts {
                         entry.rejected = true; return
                     }
                     entry.parentID = origin.parentID
+                    entry.acceptsUsage = origin.parentID == nil && payload["model_provider"] as? String == "openai"
+                        && (payload["forked_from_id"] == nil || payload["forked_from_id"] is NSNull)
                     entry.verified = true
                     entry.headerEnd = UInt64(end + 1)
                     entry.info.type = "main"
@@ -291,6 +297,13 @@ final class CodexLiveRollouts {
             entry.inheritedPrefix = false
         }
         if let turn, entry.retired.contains(turn) { return }
+        if event == "token_count" {
+            if entry.acceptsUsage, timestamp <= now, turn == nil || entry.turn == nil || turn == entry.turn,
+               let rates = payload["rate_limits"] as? [String: Any], rates["limit_id"] as? String == "codex" {
+                onRateLimits?(timestamp, rates)
+            }
+            return // Accounting never changes the turn, activity time or completion state.
+        }
         if type == "turn_context" {
             if let turn, let current = entry.turn, turn != current { return }
             if entry.turn == nil { entry.turn = turn }
