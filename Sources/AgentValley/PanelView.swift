@@ -2903,9 +2903,9 @@ struct WaitBadge: View {
 enum AppIcons {
     private static var known: [String: NSImage] = [:]
 
-    static func icon(of bundle: URL) -> NSImage {
+    static func icon(of bundle: URL, load: (String) -> NSImage = { NSWorkspace.shared.icon(forFile: $0) }) -> NSImage {
         if let icon = known[bundle.path] { return icon }
-        var icon = NSWorkspace.shared.icon(forFile: bundle.path)
+        var icon = load(bundle.path)
         // The system keeps many drawings of one icon, and those made for a screen that is not
         // Retina have a white rim as wide as the mark inside. A 12 point icon on a Retina screen
         // is 24 pixels, which is one of them. So only the 128 pixel drawing is kept, whose rim

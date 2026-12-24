@@ -27,16 +27,6 @@ jobs:
         timeout-minutes: 6
         env:
           NSUnbufferedIO: "YES"
-        run: |
-          # If XCTest stalls, report its main thread before the CI timeout.
-          (
-            sleep 150
-            pid=$(pgrep -f '[/]xctest .*AgentValleyPackageTests.xctest' | head -1) || exit 0
-            sample "$pid" 1 -file "$RUNNER_TEMP/xctest.sample" >/dev/null 2>&1 || exit 0
-            grep -A 55 -m 1 'Call graph:' "$RUNNER_TEMP/xctest.sample"
-          ) &
-          monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true' EXIT
-          swift test --skip-build --disable-keychain
+        run: swift test --skip-build --disable-keychain
       - name: Build the app
         run: ./build-app.sh

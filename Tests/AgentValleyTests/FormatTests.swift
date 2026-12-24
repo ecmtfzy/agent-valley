@@ -531,9 +531,20 @@ final class FormatTests: XCTestCase {
     }
 
     // A card is drawn again every second: its app's icon is asked of the system once.
-    func testAnAppsIconIsAskedForOnce() {
-        let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-        XCTAssertTrue(AppIcons.icon(of: finder) === AppIcons.icon(of: finder))
+    @MainActor func testAnAppsIconIsAskedForOnce() {
+        // Querying the host's icon service can hang on a headless macOS runner.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = root.appendingPathComponent("One.app")
+        let second = root.appendingPathComponent("Two.app")
+        var queries: [String] = []
+        func load(_ path: String) -> NSImage {
+            queries.append(path)
+            return NSImage(size: NSSize(width: 128, height: 128))
+        }
+        let icon = AppIcons.icon(of: first, load: load)
+        XCTAssertTrue(icon === AppIcons.icon(of: first, load: load))
+        XCTAssertFalse(icon === AppIcons.icon(of: second, load: load))
+        XCTAssertEqual(queries, [first.path, second.path])
     }
 
     // The line under the notch counts agents. A group's line counts sessions, and says so.
