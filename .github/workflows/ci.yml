@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   codex-python:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Test Codex hook bridge and read-only runtime helper
@@ -18,7 +18,7 @@ jobs:
       - name: Test Claude usage recovery helper
         run: python3 -m unittest discover -s integrations/claude -p 'test_*.py'
   test:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Test
