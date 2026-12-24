@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -244,17 +245,16 @@ class ProbeRoutingTests(unittest.TestCase):
 
 
 class ProbeCleanupTests(unittest.TestCase):
-    # The probe and its fake CLI each start /usr/bin/python3. A 0.1-second
-    # request budget can expire before the simulator writes its PID at all.
-    # Keep timeout cases short, but let them actually reach the cleanup path.
-    fixture_timeout = 1.0
+    # Run both children with the test interpreter. The macOS /usr/bin/python3
+    # launcher can spend the entire request budget locating Xcode on a cold host.
+    fixture_timeout = 2.0
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='agentvalley-probe-test-')
         self.root = Path(self.directory.name)
         self.pid_file = self.root / 'owned-proxy.pid'
         self.fake = self.root / 'fake-codex'
-        self.fake.write_text('''#!/usr/bin/python3
+        self.fake.write_text('#!' + sys.executable + '''
 import os, signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open(os.environ['AGENTVALLEY_PROBE_TEST_PID_FILE'], 'w') as output:
@@ -280,14 +280,17 @@ while True:
     def start(self, timeout, limits=False):
         environment = dict(os.environ, AGENTVALLEY_PROBE_TEST_PID_FILE=str(self.pid_file))
         self.process = subprocess.Popen(
-            ['/usr/bin/python3', str(PROBE), '--limits' if limits else 'test-owned-thread', '--codex',
+            [sys.executable, str(PROBE), '--limits' if limits else 'test-owned-thread', '--codex',
              str(self.fake), '--timeout', str(timeout)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self.pid_file.exists() and self.pid_file.read_text():
                 self.proxy_pid = int(self.pid_file.read_text())
                 return
+            if self.process.poll() is not None:
+                stdout, stderr = self.process.communicate()
+                self.fail(f'Fixture exited before readiness: {stdout[:256]!r} {stderr[:256]!r}')
             time.sleep(0.01)
         self.fail('Owned fake proxy did not start')
 
@@ -297,9 +300,9 @@ while True:
         self.proxy_pid = None
 
     def test_timeout_kills_and_reaps_a_proxy_that_ignores_term(self):
-        began = time.monotonic()
         self.start(self.fixture_timeout)
-        output, _ = self.process.communicate(timeout=2)
+        began = time.monotonic()
+        output, _ = self.process.communicate(timeout=self.fixture_timeout + 1)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
         self.assertLess(time.monotonic() - began, self.fixture_timeout + 1.0)
@@ -316,9 +319,9 @@ while True:
         self.assert_proxy_reaped()
 
     def test_limits_timeout_reaps_owned_proxy(self):
-        began = time.monotonic()
         self.start(self.fixture_timeout, limits=True)
-        output, _ = self.process.communicate(timeout=2)
+        began = time.monotonic()
+        output, _ = self.process.communicate(timeout=self.fixture_timeout + 1)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
         self.assertNotIn(b'thread_id', output)
@@ -347,7 +350,7 @@ class StdioFallbackTests(ProbeCleanupTests):
     def setUp(self):
         super().setUp()
         self.requests = Path(str(self.pid_file) + '.requests')
-        self.fake.write_text('''#!/usr/bin/python3
+        self.fake.write_text('#!' + sys.executable + '''
 import json, os, signal, sys, time
 if sys.argv[1:] == ['app-server', 'proxy']:
     sys.exit(1)
@@ -391,10 +394,10 @@ for line in sys.stdin:
         self.assert_proxy_reaped()
 
     def test_fallback_timeout_reaps_process_within_shared_budget(self):
-        began = time.monotonic()
         with patch.dict(os.environ, {'AGENTVALLEY_PROBE_TEST_HANG': '1'}):
             self.start(self.fixture_timeout, limits=True)
-        output, _ = self.process.communicate(timeout=2)
+        began = time.monotonic()
+        output, _ = self.process.communicate(timeout=self.fixture_timeout + 1)
         self.assertEqual(self.process.returncode, 1)
         self.assertIn(b'Timed out reading', output)
         self.assertLess(time.monotonic() - began, self.fixture_timeout + 1.0)
