@@ -72,7 +72,26 @@ enum Pricing {
     /// In dollars, or nil when the table does not know the model, or knows no price for it in
     /// fast mode.
     static func cost(of answer: LedgerAnswer) -> Double? {
-        guard let model = model(answer.model) else { return nil }
+        cost(of: answer, model: model(answer.model))
+    }
+
+    /// Resolve each model id once per report, including dated ids and unknown models.
+    /// Prompt length, service options and token counts still belong to each answer.
+    struct Lookup {
+        private var resolved: [String: Model?] = [:]
+
+        mutating func cost(of answer: LedgerAnswer) -> Double? {
+            if let cached = resolved[answer.model] {
+                return Pricing.cost(of: answer, model: cached)
+            }
+            let found = Pricing.model(answer.model)
+            resolved.updateValue(found, forKey: answer.model)
+            return Pricing.cost(of: answer, model: found)
+        }
+    }
+
+    private static func cost(of answer: LedgerAnswer, model: Model?) -> Double? {
+        guard let model else { return nil }
         let price = answer.prompt > longPrompt ? model.long ?? model.price : model.price
         var times = answer.us ? 1.1 : 1
         if answer.fast {

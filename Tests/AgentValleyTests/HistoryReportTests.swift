@@ -87,6 +87,22 @@ final class HistoryReportTests: XCTestCase {
         XCTAssertLessThan(seconds, limit, "\(seconds) s")
     }
 
+    func testRepeatedFoldersAndModelsKeepEachSessionsStartAndEachAnswersPrice() {
+        let parent = "/Users/me/app", child = parent + "/lib"
+        let at = "2026-10-12T09:00:00.000Z"
+        let rows = [
+            answer("a", at, folder: child, session: "root", output: 50_000),
+            answer("b", at, folder: child, session: "lib", output: 100_000),
+            answer("c", at, folder: child, session: "root", model: "gpt-6.1", output: 22),
+            answer("d", at, folder: child, session: "lib", model: "gpt-6.1", output: 44),
+        ]
+        let slice = LedgerSlice(answers: rows, folders: [parent, child], starts: ["root": parent])
+        let interval = HistoryReport.interval(of: .month, around: date(at), calendar: utc)
+        let priced = HistoryReport.priced(slice, in: interval, home: home)
+        XCTAssertEqual(priced.map(\.project), [parent, child, parent, child])
+        XCTAssertEqual(priced.map(\.cost), [1, 2, nil, nil])
+    }
+
     func testAReportIsReadyOnlyOverTheAnswersOfItsOwnStretch() {
         let october = HistoryReport.interval(of: .month, around: date("2026-10-15T12:00:00.000Z"), calendar: utc)
         let slice = LedgerSlice(answers: [answer("a", "2026-10-12T09:00:00.000Z", output: 50_000)], interval: october)

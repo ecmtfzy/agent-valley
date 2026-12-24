@@ -181,17 +181,30 @@ struct HistoryReport: Equatable {
         }
         var folderPlaces: [String: Projects.Place] = [:]
         for folder in slice.folders { folderPlaces[folder] = place(folder, start: nil) }
-        var places: [String: Projects.Place] = [:]
+        struct Location: Hashable {
+            let folder: String
+            let start: String?
+        }
+        var places: [Location: Projects.Place] = [:]
+        var used: [Projects.Place] = []
         var items: [(answer: LedgerAnswer, place: Projects.Place)] = []
+        items.reserveCapacity(slice.answers.count)
         for answer in slice.answers where stretch.start <= answer.at && answer.at < stretch.end {
-            let start = slice.starts[answer.session]
-            let id = answer.folder + "\u{0}" + (start ?? "")
-            let found = places[id] ?? place(answer.folder, start: start)
+            let id = Location(folder: answer.folder, start: slice.starts[answer.session])
+            if let found = places[id] {
+                items.append((answer, found))
+                continue
+            }
+            let knownFolder = id.start == nil ? folderPlaces[id.folder] : nil
+            let found = knownFolder ?? place(id.folder, start: id.start)
             places[id] = found
+            // First use determines the fallback name, even for a folder outside slice.folders.
+            used.append(found)
             items.append((answer, found))
         }
-        let names = Projects.names(folderPlaces, lastUsed: slice.lastUsed, also: items.map(\.place), among: Set(items.map(\.place.key)))
-        let priced = items.map { Priced(answer: $0.answer, cost: Pricing.cost(of: $0.answer), project: $0.place.key, name: names[$0.place.key] ?? $0.place.name) }
+        let names = Projects.names(folderPlaces, lastUsed: slice.lastUsed, also: used, among: Set(used.map(\.key)))
+        var prices = Pricing.Lookup()
+        let priced = items.map { Priced(answer: $0.answer, cost: prices.cost(of: $0.answer), project: $0.place.key, name: names[$0.place.key] ?? $0.place.name) }
         return (priced, names)
     }
 
