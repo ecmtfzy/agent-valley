@@ -1,4 +1,5 @@
 import concurrent.futures
+import fcntl
 import importlib.util
 import json
 import os
@@ -7,6 +8,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 SCRIPT = Path(__file__).with_name("bridge.py")
@@ -60,6 +63,32 @@ class BridgeTests(unittest.TestCase):
             records = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertEqual(len(records), 24, "Concurrent emit produced missing or extra records")
             self.assertEqual({r["session_id"] for r in records}, {f"thread-{index}" for index in range(24)})
+            times = [record["timestamp"] for record in records]
+            self.assertEqual(times, sorted(times))
+
+    def test_delayed_writer_preserves_one_complete_event(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "events.jsonl"
+            path.touch(mode=0o600)
+            event = {"event": "Stop", "session_id": "test", "timestamp": "ignored",
+                     "display_input": {"command": 'test "quote"\n你好'}}
+            started = threading.Event()
+            def write():
+                started.set()
+                bridge.append_event(path, event)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                with path.open("ab") as owner:
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                    pending = pool.submit(write)
+                    self.assertTrue(started.wait(timeout=2))
+                    time.sleep(0.35)
+                    self.assertFalse(pending.done())
+                    fcntl.flock(owner, fcntl.LOCK_UN)
+                pending.result(timeout=2)
+            record = json.loads(path.read_text())
+            self.assertEqual(record["display_input"], event["display_input"])
+            self.assertRegex(record["timestamp"], r"^\d{4}-.*\.\d{3}Z$")
+            self.assertEqual(event["timestamp"], "ignored")
 
     def test_symlink_and_shared_file_fail_open_without_writing(self):
         with tempfile.TemporaryDirectory() as folder:

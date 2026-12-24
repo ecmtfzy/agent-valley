@@ -24,6 +24,8 @@ EVENTS = (
 )
 MAX_INPUT = 1024 * 1024
 MAX_JOURNAL = 16 * 1024 * 1024
+# Allow a descheduled writer to resume, within the two-second status hook budget.
+JOURNAL_LOCK_WAIT = 1.0
 MAX_REPLY = 8192
 ANSWER_WAIT = 590
 MESSAGE_WAIT = 86390
@@ -91,13 +93,19 @@ def append_event(path, event):
     path = Path(path)
     if not path.is_absolute():
         raise ValueError("The event journal path must be absolute")
+    # Encode the potentially large display input before contending for the lock.
+    # Stamp under the lock so concurrent hooks have timestamps in append order.
+    fields = dict(event)
+    fields.pop("timestamp", None)
+    encoded = json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode()
+    prefix = encoded[:-1] + (b',' if fields else b'') + b'"timestamp":"'
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("The event journal must be a private regular file owned by you")
-        deadline = time.monotonic() + 0.25
+        deadline = time.monotonic() + JOURNAL_LOCK_WAIT
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -106,14 +114,15 @@ def append_event(path, event):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("The event journal is busy")
                 time.sleep(0.01)
-        event = dict(event)
-        event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        data = (json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
-        if os.fstat(fd).st_size + len(data) > MAX_JOURNAL:
-            raise ValueError("The prototype journal is full; stop the preview and remove its journal before restarting")
-        written = os.write(fd, data)
-        if written != len(data):
-            raise OSError("Incomplete event journal write")
+        try:
+            stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            data = prefix + stamp.encode("ascii") + b'"}\n'
+            if os.fstat(fd).st_size + len(data) > MAX_JOURNAL:
+                raise ValueError("The prototype journal is full; stop the preview and remove its journal before restarting")
+            if os.write(fd, data) != len(data):
+                raise OSError("Incomplete event journal write")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
