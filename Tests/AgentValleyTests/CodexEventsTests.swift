@@ -72,7 +72,8 @@ final class CodexEventsTests: XCTestCase {
             card = try XCTUnwrap(store.readCards(now: epoch.addingTimeInterval(3)).first)
             XCTAssertEqual(card.main?.activity, .thinking)
             XCTAssertEqual(card.main?.info.openTools.count, 0)
-            XCTAssertEqual(card.main?.step, "Bash")
+            XCTAssertEqual(card.main?.info.lastStep, "Bash")
+            XCTAssertEqual(card.main?.step, "Thinking · after Bash")
         }
     }
 

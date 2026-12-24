@@ -32,7 +32,13 @@ struct AgentInfo: Equatable {
 struct AgentRow: Equatable {
     let id: String; let info: AgentInfo; let status: AgentStatus; let elapsed: TimeInterval
     var quietFor: TimeInterval = 0, calledBusy = false
-    var step: String { info.lastStep }
+    var step: String {
+        if status == .needsYou && !info.asking && !info.lastStepAsRun.isEmpty { return info.lastStepAsRun }
+        if status == .working && info.openTools.isEmpty && !info.lastStep.isEmpty {
+            return "Thinking · after " + info.lastStep
+        }
+        return info.lastStep
+    }
 }
 struct SessionCard: Equatable {
     let id: String, project: String, branch: String

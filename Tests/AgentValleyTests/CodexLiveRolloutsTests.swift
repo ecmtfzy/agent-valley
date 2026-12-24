@@ -197,7 +197,8 @@ final class CodexLiveRolloutsTests: XCTestCase {
             "turn_id": "turn-1", "item": ["type": "CommandExecution", "command": "PRIVATE", "output": "PRIVATE"]]))
         let first = try XCTUnwrap(reader.readCards(now: epoch).first)
         XCTAssertEqual(first.main?.status, .working)
-        XCTAssertEqual(first.main?.step, "Bash")
+        XCTAssertEqual(first.main?.info.lastStep, "Bash")
+        XCTAssertEqual(first.main?.step, "Thinking · after Bash")
         try append(line("event_msg", ["type": "item_completed", "thread_id": other, "turn_id": "turn-1",
             "item": ["type": "AgentMessage", "phase": "final_answer"]], at: 1), to: file, at: 1)
         XCTAssertEqual(reader.readCards(now: epoch.addingTimeInterval(1)).first?.main?.status, .working)
