@@ -312,6 +312,38 @@ final class CodexUsageTests: XCTestCase {
         XCTAssertNil(Pricing.cost(of: answer))
     }
 
+    func testClaudeBillingSpendExcludesCodexWhileHistoryAndTokensKeepBoth() throws {
+        let (base, reader, file) = try fixture()
+        let at = "2026-10-26T00:01:00.000Z"
+        try (data("session_meta", ["id": id, "cwd": "/tmp/project"], at: at) + Data([10])
+             + data("turn_context", ["model": "gpt-6-astra"], at: at) + Data([10])
+             + usage(total: counts(100, 60, 30), at: at) + Data([10])).write(to: file)
+        let database = base.appendingPathComponent("support/history.sqlite")
+        let store = UsageLedger(root: base.appendingPathComponent("projects"), database: database, codexUsage: reader)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let codexOnly = store.scan(now: now, calendar: calendar)
+        XCTAssertNil(codexOnly.problem)
+        XCTAssertTrue(codexOnly.summary.spentToday.isEmpty)
+        XCTAssertTrue(codexOnly.summary.unpricedToday.isEmpty)
+        do {
+            let db = try SQLite(path: database.path)
+            for (session, model, output) in [("claude-priced", "claude-opus-5-5", 50_000),
+                                             ("claude-unpriced", "claude-future", 90),
+                                             ("codex-priced-fixture", "claude-opus-5-5", 50_000)] {
+                try db.rows("INSERT INTO answers VALUES (?, ?, '', ?, 'main', ?, 0, 0, 0, 0, 0, 0, ?, 0)",
+                            [.text(session), .real(now.timeIntervalSince1970), .text(session), .text(model), .int(Int64(output))])
+            }
+        }
+        let mixed = store.scan(now: now, calendar: calendar)
+        XCTAssertNil(mixed.problem)
+        XCTAssertEqual(mixed.summary.spentToday, ["claude-priced": 1])
+        XCTAssertEqual(mixed.summary.unpricedToday, ["claude-unpriced"])
+        XCTAssertEqual(mixed.summary.today.output, 100_120)
+        let history = try store.slice(DateInterval(start: .distantPast, end: .distantFuture))
+        XCTAssertEqual(history.answers.count, 4)
+    }
+
     func testKnownChildIDsAreDiscoveredWithoutTheirOwnSessionStartHook() throws {
         let (base, reader, file) = try fixture()
         let child = file.deletingLastPathComponent().appendingPathComponent("rollout-2026-10-26T09-00-00-" + other + ".jsonl")

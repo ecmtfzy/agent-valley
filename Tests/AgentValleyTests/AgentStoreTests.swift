@@ -1,3 +1,5 @@
+import AgentValleyCrew
+import Combine
 import CoreServices
 import XCTest
 @testable import AgentValley
@@ -107,6 +109,28 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertEqual(cards.map(\.git), [place])
     }
 
+    // A worktree removed while its session is still listed: the card stays under its checkout's
+    // project, not under Superset's name for the project, and still does after a relaunch.
+    func testACardStaysUnderItsCheckoutAfterItsWorktreeIsRemoved() throws {
+        try FileManager.default.createDirectory(atPath: store.root + "/agent-valley/.git/worktrees/ws", withIntermediateDirectories: true)
+        try write("gitdir: \(store.root)/agent-valley/.git/worktrees/ws\n", to: "AgentValley/ws/.git")
+        let cwd = store.root + "/AgentValley/ws", checkout = store.root + "/agent-valley"
+        let at = stamp(Date())
+        let path = try write(#"{"type":"user","timestamp":"\#(at)","cwd":"\#(cwd)","gitBranch":"ws","message":{"role":"user","content":"Hi"}}"# + "\n"
+            + #"{"type":"assistant","timestamp":"\#(at)","cwd":"\#(cwd)","gitBranch":"ws","message":{"model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"Hello."}]}}"# + "\n",
+            to: "proj/s1.jsonl")
+        let library = try library()
+        let first = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        first.ingest(path: path)
+        func project(_ store: AgentStore) -> [String] { store.cards(now: Date()).flatMap { [$0.projectKey, $0.belongsTo] } }
+        XCTAssertEqual(project(first), [checkout, "agent-valley"])
+        try FileManager.default.removeItem(atPath: cwd)
+        XCTAssertEqual(project(first), [checkout, "agent-valley"])
+        let second = newStore(like: first, library: library)
+        second.ingest(path: path)
+        XCTAssertEqual(project(second), [checkout, "agent-valley"])
+    }
+
     // A home folder kept in git, for the settings in it, is no project: a folder in it that is
     // no checkout of its own is named by its path.
     func testAHomeFolderInGitIsNoProject() {
@@ -167,6 +191,159 @@ final class AgentStoreTests: XCTestCase {
         let reading = AgentStore(root: URL(fileURLWithPath: store.root), sessions: folder,
                                  processStart: { alive.contains($0) ? Date(timeIntervalSince1970: 0) : nil })
         return (reading, folder)
+    }
+
+    // MARK: crew names for the plugin's SessionStart and SubagentStart hooks
+
+    private func introduce(_ request: CrewIntroRequest, names: Bool = true, on other: AgentStore? = nil, tags: Bool = true) -> Data? {
+        let replied = expectation(description: "introduce replied")
+        var body: Data?
+        (other ?? store).introduce(request, names: names, tags: tags) { body = $0; replied.fulfill() }
+        wait(for: [replied], timeout: 2)
+        return body
+    }
+
+    private func note(_ data: Data?) -> String? {
+        let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return (object?["hookSpecificOutput"] as? [String: Any])?["additionalContext"] as? String
+    }
+
+    private func start(_ session: String, in cwd: String? = nil, pid: Int32? = nil, terminal: String? = nil) -> CrewIntroRequest {
+        CrewIntroRequest(event: "SessionStart", session: session, cwd: cwd ?? store.root + "/work", agentType: "", pid: pid, terminal: terminal)
+    }
+
+    func testSessionStartSeatsAndNamesTheLead() throws {
+        let text = try XCTUnwrap(note(introduce(start("s1"))))
+        let look = try XCTUnwrap(store.looks["s1"])
+        XCTAssertTrue(text.contains("draws this session as \(Crew.lead(look).name)"), text)
+    }
+
+    // The tags go in only where the session's terminal can draw them, asked by its Claude Code
+    // process and the terminal it names.
+    func testTheNotesCarryTagsOnlyWhereTheTerminalDrawsThem() throws {
+        for draws in [true, false] {
+            var asked: [CrewIntroRequest] = []
+            let other = AgentStore(root: URL(fileURLWithPath: store.root), drawsTags: { asked.append($0); return draws })
+            let lead = try XCTUnwrap(note(introduce(start("f1", pid: 4321, terminal: "ghostty"), on: other)))
+            let sub = try XCTUnwrap(note(introduce(CrewIntroRequest(event: "SubagentStart", session: "f1", cwd: store.root + "/work", agentType: "Plan", pid: 4321, terminal: "ghostty"), on: other)))
+            let judy = CrewFont.Tag.text(.plan)
+            XCTAssertEqual(lead.contains(judy), draws, lead)
+            XCTAssertEqual(sub.contains(judy), draws, sub)
+            XCTAssertEqual(asked.map(\.pid), [4321, 4321])
+            XCTAssertEqual(asked.map(\.terminal), ["ghostty", "ghostty"])
+        }
+    }
+
+    // With the name tags switched off the names stay plain, and the terminal is not even asked.
+    func testNoTagsWhenTheyAreSwitchedOff() throws {
+        var asked = 0
+        let other = AgentStore(root: URL(fileURLWithPath: store.root), drawsTags: { _ in asked += 1; return true })
+        let lead = try XCTUnwrap(note(introduce(start("f1", pid: 4321), on: other, tags: false)))
+        let sub = try XCTUnwrap(note(introduce(CrewIntroRequest(event: "SubagentStart", session: "f1", cwd: store.root + "/work", agentType: "Plan", pid: 4321), on: other, tags: false)))
+        XCTAssertFalse(lead.contains("name tag"), lead)
+        XCTAssertFalse(sub.contains("name tag"), sub)
+        XCTAssertEqual(asked, 0)
+    }
+
+    // A sub-agent names its lead only once the lead knows its own name.
+    func testASubAgentIsNamedOnlyAfterItsLead() throws {
+        let faye = CrewIntroRequest(event: "SubagentStart", session: "s1", cwd: store.root + "/work", agentType: "Explore", pid: nil)
+        XCTAssertEqual(note(introduce(faye)), CrewIntro.inShortNote)
+        _ = introduce(start("s1"))
+        let text = try XCTUnwrap(note(introduce(faye)))
+        XCTAssertTrue(text.contains("draws you as Faye"), text)
+        XCTAssertTrue(text.contains("Hand your report back to \(Crew.lead(try XCTUnwrap(store.looks["s1"])).name)"), text)
+    }
+
+    // The library wants a plain summary from every sub-agent, so a named seat gets it after the names.
+    func testSubagentStartCarriesInShortWithNames() throws {
+        _ = introduce(start("s1"))
+        let faye = CrewIntroRequest(event: "SubagentStart", session: "s1", cwd: store.root + "/work", agentType: "Explore", pid: nil)
+        let text = try XCTUnwrap(note(introduce(faye)))
+        XCTAssertTrue(text.hasSuffix("\n\n" + CrewIntro.inShortNote), text)
+        XCTAssertTrue(text.contains("draws you as Faye"), text)
+    }
+
+    // With the names switched off the sub-agent still opens with In short, and hears no names.
+    func testSubagentStartCarriesInShortWithoutNames() {
+        _ = introduce(start("s1"))
+        let faye = CrewIntroRequest(event: "SubagentStart", session: "s1", cwd: store.root + "/work", agentType: "Explore", pid: nil)
+        XCTAssertEqual(note(introduce(faye, names: false)), CrewIntro.inShortNote)
+    }
+
+    // A session that started while the app was closed is seated from its card, but its lead
+    // never heard its name: its sub-agents stay unnamed rather than say it first.
+    func testASubAgentOfASessionSeatedOnlyByItsCardGetsNoName() throws {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = toolUse.replacingOccurrences(of: "2026-10-12T02:00:05.000Z", with: stamp)
+        store.ingest(path: try write(line + "\n", to: "proj/s5.jsonl"))
+        store.publish()
+        let published = expectation(description: "looks published")
+        DispatchQueue.main.async { published.fulfill() }
+        wait(for: [published], timeout: 2)
+        XCTAssertNotNil(store.looks["s5"])
+        XCTAssertEqual(note(introduce(CrewIntroRequest(event: "SubagentStart", session: "s5", cwd: "/w", agentType: "Explore", pid: nil))), CrewIntro.inShortNote)
+    }
+
+    // Superset opens several worktrees of one checkout at once, before their records are read.
+    func testTwoSessionsStartingTogetherGetTwoPeople() throws {
+        _ = introduce(start("s1"))
+        _ = introduce(start("s2"))
+        XCTAssertNotEqual(try XCTUnwrap(store.looks["s1"]).face, try XCTUnwrap(store.looks["s2"]).face)
+    }
+
+    // /clear starts a new session in the same terminal, whose record may still name the old one.
+    func testClearKeepsTheFaceOfTheTerminal() throws {
+        let (reading, folder) = try storeWithRecords(alive: [7])
+        try Data(recordJSON(pid: 7, session: "old", status: "idle").utf8).write(to: folder.appendingPathComponent("7.json"))
+        reading.readSessions()
+        _ = introduce(start("old", pid: 7), on: reading)
+        _ = introduce(start("new", pid: 7), on: reading)
+        XCTAssertEqual(reading.looks["new"], try XCTUnwrap(reading.looks["old"]))
+    }
+
+    // Quit claude and start it again within a minute: the first one is gone, so the regular is back.
+    func testAQuickRestartGetsTheRegularBack() throws {
+        let (reading, folder) = try storeWithRecords(alive: [7, 8, 9])
+        // Another live session elsewhere, so the store goes by records.
+        try Data(recordJSON(pid: 9, session: "other", status: "idle").utf8).write(to: folder.appendingPathComponent("9.json"))
+        try Data(recordJSON(pid: 7, session: "s1", status: "idle").utf8).write(to: folder.appendingPathComponent("7.json"))
+        reading.readSessions()
+        _ = introduce(start("s1", pid: 7), on: reading)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("7.json"))
+        reading.readSessions()
+        _ = introduce(start("s2", pid: 8), on: reading)
+        XCTAssertEqual(reading.looks["s2"], try XCTUnwrap(reading.looks["s1"]))
+    }
+
+    // /clear in a session's first minute, the record already moved to the new session when the hook lands.
+    func testClearAfterTheRecordMovedKeepsTheFace() throws {
+        let (reading, folder) = try storeWithRecords(alive: [7])
+        try Data(recordJSON(pid: 7, session: "old", status: "idle").utf8).write(to: folder.appendingPathComponent("7.json"))
+        reading.readSessions()
+        _ = introduce(start("old", pid: 7), on: reading)
+        try Data(recordJSON(pid: 7, session: "new", status: "idle").utf8).write(to: folder.appendingPathComponent("7.json"))
+        reading.readSessions()
+        _ = introduce(start("new", pid: 7), on: reading)
+        XCTAssertEqual(reading.looks["new"], try XCTUnwrap(reading.looks["old"]))
+    }
+
+    // A home folder kept in git, for its settings, is no project: on the card's path or the hook's.
+    func testTheHookAndTheCardShareTheHomeFolderRule() {
+        let home = GitPlace(worktree: "/h", checkout: "/h"), repo = GitPlace(worktree: "/h/app", checkout: "/h/app")
+        XCTAssertNil(AgentStore.projectPlace(of: "/h/notes", home: "/h", git: { _ in home }))
+        XCTAssertEqual(AgentStore.projectPlace(of: "/h/app/src", home: "/h", git: { _ in repo }), repo)
+        XCTAssertNil(AgentStore.projectPlace(of: "", home: "/h", git: { _ in repo }))
+    }
+
+    func testEmptyOrUnknownInputSeatsNobody() {
+        XCTAssertNil(introduce(start("s1", in: "")))
+        XCTAssertNil(introduce(CrewIntroRequest(event: "PreToolUse", session: "s2", cwd: store.root + "/work", agentType: "", pid: nil)))
+        let settled = expectation(description: "store published")
+        store.introduce(start("s3")) { _ in settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        XCTAssertNil(store.looks["s1"])
+        XCTAssertNil(store.looks["s2"])
     }
 
     // A quiet agent may be waiting on the person, so it keeps its session out of the fold.
@@ -438,6 +615,12 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertEqual(stuck.movedAt, now.addingTimeInterval(-300))
         XCTAssertTrue(stuck.canHide)
         XCTAssertFalse(cards.first { $0.id == "/r/p/s2" }!.canHide, "a working session has nothing to put away")
+        // An idle one can be put away too: a session opened for one question, done with.
+        XCTAssertTrue(card("idle", main: .done, agents: [.done]).canHide)
+        XCTAssertFalse(card("lead done", main: .done, agents: [.working]).canHide)
+        var serving = card("serving", main: .done)
+        serving.jobs = [job]
+        XCTAssertFalse(serving.canHide, "an idle session with a job running still has work under way")
         XCTAssertEqual(AgentStore.showing(cards, hidden: [:]).count, 2)
         XCTAssertEqual(AgentStore.showing(cards, hidden: ["/r/p/s1": now.addingTimeInterval(-300)]).map(\.id), ["/r/p/s2"])
         // It has moved since it was hidden: back it comes.
@@ -454,6 +637,11 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertEqual(AgentStore.putAway(cards, hidden: ["/r/p/s1": now.addingTimeInterval(-300)]).map(\.id), ["/r/p/s1"])
         // It has moved since: it is back in the list, not among the hidden.
         XCTAssertTrue(AgentStore.putAway(cards, hidden: ["/r/p/s1": now.addingTimeInterval(-900)]).isEmpty)
+        // An idle session put away is cleared: nothing waits in it to bring back.
+        let idle = card("idle", main: .done)
+        let hidden = ["idle": now]
+        XCTAssertTrue(AgentStore.showing([idle], hidden: hidden).isEmpty)
+        XCTAssertTrue(AgentStore.putAway([idle], hidden: hidden).isEmpty)
     }
 
     func testACardIsCalledByItsTitleOrElseItsFolder() {
@@ -597,6 +785,21 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertNil(AgentStore.longestWait([sessions[1]]))
     }
 
+    // The alert is about the one who just started to wait: the shortest wait, not the longest.
+    func testTheNewestWaitIsTheAlertsOwn() {
+        func row(_ id: String, _ status: AgentStatus, _ waited: TimeInterval) -> AgentRow {
+            AgentRow(id: id, info: AgentInfo(), status: status, elapsed: 0, quietFor: waited)
+        }
+        let sessions = [
+            SessionCard(id: "a", project: "a", branch: "", main: row("old", .needsYou, 300), agents: [row("busy", .working, 2)], startedAt: now),
+            SessionCard(id: "b", project: "b", branch: "", main: row("new", .needsYou, 14), agents: [], startedAt: now),
+        ]
+        let newest = AgentStore.newestWait(sessions)
+        XCTAssertEqual(newest?.card.id, "b")
+        XCTAssertEqual(newest?.row.id, "new")
+        XCTAssertNil(AgentStore.newestWait([SessionCard(id: "c", project: "c", branch: "", main: row("busy", .working, 2), agents: [], startedAt: now)]))
+    }
+
     func testAGroupsLineStandsOverItsFirstCard() {
         let listed = AgentStore.ordered([
             card("working1", main: .working), card("waiting", main: .needsYou), card("working2", main: .working), card("idle", main: .done),
@@ -672,6 +875,24 @@ final class AgentStoreTests: XCTestCase {
         ])
     }
 
+    // A click on a project's line shuts its cards away and the arrow keys pass them by. One
+    // that needs the person stays, and a session alone, with no line to click, is never shut.
+    func testAShutProjectKeepsItsLineAndWhatNeedsThePerson() {
+        let web = GitPlace(worktree: "/a/web", checkout: "/a/web")
+        let listed = [
+            card("w1", main: .working, git: web), card("w2", main: .needsYou, git: web),
+            card("a1", main: .working, git: GitPlace(worktree: "/a/api", checkout: "/a/api")),
+        ]
+        let list = AgentStore.arrange(listed, idle: .fold, shut: ["/a/web"])
+        XCTAssertEqual(list.cards.map(\.id), ["w1", "w2", "a1"])
+        XCTAssertEqual(list.shut, ["w1"])
+        XCTAssertEqual(list.walked(idleExpanded: false).map(\.id), ["w2", "a1"])
+        // The quiet line's hint goes to a row that is drawn.
+        let quiet = AgentStore.arrange([card("q1", main: .quiet, git: web), card("q2", main: .quiet)], idle: .fold, shut: ["/a/web"])
+        XCTAssertEqual(quiet.hintRow, "q2/main")
+        XCTAssertEqual(AgentStore.arrange([card("w1", main: .working, git: web)], idle: .fold, shut: ["/a/web"]).shut, [])
+    }
+
     // Two checkouts that happen to share a folder name are two projects. A session in a folder
     // inside a checkout is in that checkout's worktree, not in one more.
     func testByProjectACheckoutIsTheProjectNotItsName() {
@@ -693,8 +914,7 @@ final class AgentStoreTests: XCTestCase {
     // knows the tab; off again, it has forgotten it.
     func testTheStoreLooksForATabOnlyWhileAskedTo() throws {
         var reads = 0
-        // Not on disk, so the send route (which asks for a tab of its own) never counts here.
-        let ghostty = OwnerApp(bundle: URL(fileURLWithPath: "/nowhere/Ghostty.app"), name: "Ghostty")
+        let ghostty = OwnerApp(bundle: URL(fileURLWithPath: "/Applications/Ghostty.app"), name: "Ghostty")
         let place = TabPlace(terminal: .ghostty, key: "/work")
         var there = ghostty
         there.tab = place
@@ -869,38 +1089,6 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertNotEqual(looks.first, looks.last)
         XCTAssertEqual(Set(reading.looks.values.map { "\($0)" }), Set(looks.map { "\($0)" }))
         XCTAssertEqual(Roster.load(file).seats.mapValues(\.look), reading.looks)
-    }
-
-    // Claude Code writes its record's start a second or two after the kernel started the process.
-    // The tab guard compares the kernel's own time, so that is the one a session's reach carries.
-    func testReachCarriesTheKernelsStartTimeNotTheRecords() throws {
-        let kernel = Date(timeIntervalSince1970: 1_791_787_806.5)   // the record says 1_791_787_807.982
-        let folder = URL(fileURLWithPath: store.root).appendingPathComponent("records-reach")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let reading = AgentStore(root: URL(fileURLWithPath: store.root), sessions: folder,
-                                 processStart: { $0 == 111 ? kernel : nil }, owner: { _ in nil })
-        try Data(recordJSON(pid: 111, session: "s1", status: "busy").utf8).write(to: folder.appendingPathComponent("111.json"))
-        reading.readSessions()
-        reading.publish()
-        let published = expectation(description: "published")
-        DispatchQueue.main.async { published.fulfill() }
-        wait(for: [published], timeout: 2)
-        XCTAssertEqual(reading.reach["s1"]?.process, SessionProcess(pid: 111, startedAt: kernel))
-    }
-
-    // A prompt that opened since the last reading is seen at once: the record is read from disk.
-    func testARecordIsReadFreshForWhetherItWaitsOnThePerson() throws {
-        let folder = URL(fileURLWithPath: store.root).appendingPathComponent("records-fresh")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let file = folder.appendingPathComponent("111.json")
-        XCTAssertFalse(AgentStore.recordWaitsOnPerson(pid: 111, sessions: folder.path))
-        try Data(recordJSON(pid: 111, session: "s1", status: "waiting").utf8).write(to: file)
-        XCTAssertTrue(AgentStore.recordWaitsOnPerson(pid: 111, sessions: folder.path))
-        XCTAssertFalse(AgentStore.recordWaitsOnPerson(pid: 222, sessions: folder.path))
-        try Data(recordJSON(pid: 111, session: "s1", status: "busy").utf8).write(to: file)
-        XCTAssertFalse(AgentStore.recordWaitsOnPerson(pid: 111, sessions: folder.path))
-        try Data("{\"pid\":111,".utf8).write(to: file)
-        XCTAssertFalse(AgentStore.recordWaitsOnPerson(pid: 111, sessions: folder.path))
     }
 
     // An agent starting to wait on the person is the one event the bar must not let slip by.
@@ -1463,7 +1651,7 @@ final class AgentStoreTests: XCTestCase {
     }
 
     // Only a read that lands mid-rewrite may lean on the reading before it. A record that stays
-    // unreadable, or is whole but says something this app does not know, is no record.
+    // unreadable, or is whole but says something this app does not know, says nothing of the session's state.
     func testAReadingIsNotKeptOnceItsRecordStaysUnreadable() throws {
         let (reading, folder) = try storeWithRecords(alive: [111])
         func put(_ text: String) throws { try Data(text.utf8).write(to: folder.appendingPathComponent("111.json")) }
@@ -1485,6 +1673,27 @@ final class AgentStoreTests: XCTestCase {
         // A record caught missing is a session that ended, not one this app can't read.
         try put(recordJSON(pid: 111, session: "s1", status: "busy"))
         reading.readSessions()
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("111.json"))
+        reading.readSessions()
+        XCTAssertEqual(reading.states, ["s1": SessionState(activity: .idle)])
+    }
+
+    // A status this app does not know yet still says the session is open, as "shell" did before
+    // it was known: its background jobs stay on the card.
+    func testAnUnknownStatusKeepsTheSessionOpen() throws {
+        let (reading, folder) = try storeWithRecords(alive: [111])
+        try Data(recordJSON(pid: 111, session: "s1", status: "compacting").utf8).write(to: folder.appendingPathComponent("111.json"))
+        let lines = [
+            #"{"type":"assistant","timestamp":"2026-10-12T07:00:00.000Z","cwd":"/Users/me/web-app","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"b0","name":"Bash","input":{"command":"npm test","description":"Run the tests","run_in_background":true}}]}}"#,
+            #"{"type":"user","timestamp":"2026-10-12T07:00:01.000Z","toolUseResult":{"backgroundTaskId":"bjob1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b0","content":"Command running in background with ID: bjob1."}]}}"#,
+            #"{"type":"assistant","timestamp":"2026-10-12T07:00:02.000Z","message":{"model":"claude-haiku-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"Tests are running."}]}}"#,
+        ]
+        let path = try write(lines.joined(separator: "\n") + "\n", to: "proj/s1.jsonl")
+        reading.readSessions()
+        reading.ingest(path: path)
+        let later = try XCTUnwrap(reading.files[path]?.info.lastActivity).addingTimeInterval(60)
+        XCTAssertEqual(reading.cards(now: later).first?.jobs.map(\.id), ["bjob1"])
+        // Closed while its status was not known: the session is idle from then on, like any other.
         try FileManager.default.removeItem(at: folder.appendingPathComponent("111.json"))
         reading.readSessions()
         XCTAssertEqual(reading.states, ["s1": SessionState(activity: .idle)])
@@ -1529,6 +1738,24 @@ final class AgentStoreTests: XCTestCase {
         XCTAssertEqual(AgentStore.cards(from: ["/p/s.jsonl": main], now: now, running: ["s": now - 600]).first?.closed, false)
         XCTAssertEqual(AgentStore.cards(from: ["/p/s.jsonl": main], now: now).first?.closed, false)
     }
+    // A workspace deleted with its session: Claude Code is closed and the folder is gone, so
+    // nothing is left to come back to, however new its hand-back.
+    func testAClosedSessionWhoseFolderIsGoneHasNoCard() {
+        var main = tracked("/p/s", main: true, idle: 60)
+        main.info.turnEnded = true
+        var sub = tracked("/p/s/subagents/agent-a", idle: 120)
+        sub.session = "/p/s"
+        sub.info.turnEnded = true
+        sub.info.handedBackAt = now.addingTimeInterval(-120)
+        let files = ["/p/s.jsonl": main, "/p/s/subagents/agent-a.jsonl": sub]
+        let gone: (String) -> Bool = { _ in false }
+        XCTAssertTrue(AgentStore.cards(from: files, now: now, exists: gone, running: [:]).isEmpty)
+        // Still open, or the folder still there: the card stays.
+        XCTAssertEqual(AgentStore.cards(from: files, now: now, exists: gone, running: ["s": now - 600]).count, 1)
+        XCTAssertEqual(AgentStore.cards(from: files, now: now, exists: { _ in true }, running: [:]).count, 1)
+        // A Claude Code that keeps no records cannot say it is closed.
+        XCTAssertEqual(AgentStore.cards(from: files, now: now, exists: gone).count, 1)
+    }
     func testASessionWithJobsIsNeitherFoldedNorHidden() {
         var busy = card("jobs", main: .done)
         busy.jobs = [job]
@@ -1545,5 +1772,385 @@ final class AgentStoreTests: XCTestCase {
         stuck.jobs = [job]
         XCTAssertEqual(stuck.asShown.main?.status, .quiet)
         XCTAssertEqual(stuck.asShown.jobs, [job])
+    }
+
+    // Back while nobody looked: listed past the keep setting, for a day at most.
+    func testAnUnseenHandBackOutstaysTheKeepSetting() {
+        var sub = tracked("/r/p/s1", idle: 3600)
+        sub.info.turnEnded = true
+        sub.info.handedBackAt = sub.activity
+        let files = ["/r/p/s1.jsonl": tracked("/r/p/s1", main: true, idle: 3600), "/r/p/s1/subagents/agent-a.jsonl": sub]
+        XCTAssertEqual(AgentStore.visible(files, now: now).count, 2)
+        // Seen: the keep setting counts from the look.
+        var seen = files
+        seen["/r/p/s1/subagents/agent-a.jsonl"]!.seenAt = now.addingTimeInterval(-60)
+        XCTAssertEqual(AgentStore.visible(seen, now: now).count, 2)
+        seen["/r/p/s1/subagents/agent-a.jsonl"]!.seenAt = now.addingTimeInterval(-700)
+        XCTAssertTrue(AgentStore.visible(seen, now: now).isEmpty)
+        // A day on, unseen or not, it goes.
+        var old = files
+        old["/r/p/s1/subagents/agent-a.jsonl"]!.info.handedBackAt = now.addingTimeInterval(-HandBack.hold - 1)
+        XCTAssertTrue(AgentStore.visible(old, now: now).isEmpty)
+    }
+
+    func testAHandBackAfterTheLookAwaitsAnotherLook() {
+        var info = AgentInfo()
+        info.handedBackAt = now
+        var row = AgentRow(id: "a", info: info, status: .done, elapsed: 0)
+        XCTAssertTrue(row.awaitsLook)
+        row.handBackSeenAt = now.addingTimeInterval(1)
+        XCTAssertFalse(row.awaitsLook)
+        // The lead continued it and it came back again.
+        row.handBackSeenAt = now.addingTimeInterval(-1)
+        XCTAssertTrue(row.awaitsLook)
+        XCTAssertFalse(AgentRow(id: "b", info: AgentInfo(), status: .done, elapsed: 0).handsBack)
+    }
+
+    // Relaunching, or a wider keep setting rescanning old files, pops nothing up.
+    func testAHandBackFromBeforeTheLaunchIsSeen() {
+        var file = tracked("/r/p/s1", idle: 7200)
+        file.info.handedBackAt = file.activity
+        XCTAssertEqual(HandBack.seenBeforeLaunch(file, launchedAt: now).seenAt, file.info.handedBackAt)
+        file.info.handedBackAt = now.addingTimeInterval(10)
+        XCTAssertNil(HandBack.seenBeforeLaunch(file, launchedAt: now).seenAt)
+    }
+
+    func testASessionWithAnUnseenHandBackIsHeld() {
+        var c = card("s1", main: .done, agents: [.done])
+        var info = AgentInfo()
+        info.handedBackAt = now
+        c.agents[0] = AgentRow(id: c.agents[0].id, info: info, status: .done, elapsed: 0)
+        XCTAssertEqual(HandBack.awaiting([c]), [c.agents[0].id])
+        XCTAssertEqual(HandBack.holding([c], openedAt: nil), [AnswerStore.sessionID(of: c)])
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: nil)).cards.count, 1)
+    }
+
+    // A box seen in this opening holds its card until the panel shuts: an idle card does not
+    // fold into "N idle", or leave the list, under the person's eyes.
+    func testABoxSeenInThisOpeningHoldsItsCardUntilTheShut() {
+        var c = card("s1", main: .done, agents: [.done])
+        var info = AgentInfo()
+        info.handedBackAt = now.addingTimeInterval(-30)
+        var row = AgentRow(id: c.agents[0].id, info: info, status: .done, elapsed: 0)
+        row.handBackSeenAt = now
+        c.agents[0] = row
+        XCTAssertTrue(HandBack.awaiting([c]).isEmpty)
+        let opened = now.addingTimeInterval(-1)
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: opened)).cards.count, 1)
+        XCTAssertEqual(AgentStore.arrange([c], idle: .hide, keeping: HandBack.holding([c], openedAt: opened)).cards.count, 1)
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: now)).cards.count, 1)
+        // Shut, or opened again after the look: the old rules.
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: nil)).folded.count, 1)
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: now.addingTimeInterval(60))).folded.count, 1)
+    }
+
+    // A lead's own turn ending is no hand-back: a session without sub-agents folds as it always did.
+    func testALeadsEndedTurnHoldsNothing() {
+        var c = card("s1", main: .done)
+        var info = AgentInfo()
+        info.handedBackAt = now
+        c.main = AgentRow(id: c.main!.id, info: info, status: .done, elapsed: 0)
+        XCTAssertEqual(HandBack.awaiting([c]), [])
+        XCTAssertEqual(HandBack.holding([c], openedAt: nil), [])
+        XCTAssertEqual(AgentStore.arrange([c], idle: .fold, keeping: HandBack.holding([c], openedAt: nil)).folded.count, 1)
+    }
+
+    // A day on, an unseen hand-back counts as seen, though its card is listed for other reasons.
+    func testADayOldHandBackNoLongerAwaitsALook() {
+        var sub = tracked("/r/p/s1", idle: 60)
+        sub.info.turnEnded = true
+        sub.info.handedBackAt = now.addingTimeInterval(-HandBack.hold - 60)
+        let files = ["/r/p/s1.jsonl": tracked("/r/p/s1", main: true, idle: 30), "/r/p/s1/subagents/agent-a.jsonl": sub]
+        let rows = AgentStore.cards(from: files, now: now, home: "/Users/me").flatMap(\.agents)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertTrue(rows[0].handsBack)
+        XCTAssertFalse(rows[0].awaitsLook)
+    }
+
+    // A resumed sub-agent that died mid-turn is not held by its earlier hand-back.
+    func testAMidTurnResumedAgentIsNotHeldByAnOldHandBack() {
+        var sub = tracked("/r/p/s1", idle: 3 * 3600)
+        sub.info.handedBackAt = sub.activity
+        let files = ["/r/p/s1.jsonl": tracked("/r/p/s1", main: true, idle: 3 * 3600), "/r/p/s1/subagents/agent-a.jsonl": sub]
+        XCTAssertTrue(AgentStore.visible(files, now: now).isEmpty)
+    }
+
+    // The cap holds for a hand-back that came again after a look.
+    func testADayOldSecondHandBackNoLongerAwaitsALook() {
+        var sub = tracked("/r/p/s1", idle: 60)
+        sub.info.turnEnded = true
+        sub.info.handedBackAt = now.addingTimeInterval(-HandBack.hold - 60)
+        sub.seenAt = now.addingTimeInterval(-HandBack.hold - 120)
+        let files = ["/r/p/s1.jsonl": tracked("/r/p/s1", main: true, idle: 30), "/r/p/s1/subagents/agent-a.jsonl": sub]
+        let rows = AgentStore.cards(from: files, now: now, home: "/Users/me").flatMap(\.agents)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertFalse(rows[0].awaitsLook)
+    }
+
+    private func subRows(_ files: [String: TrackedFile], running: [String: Date]? = nil, states: [String: SessionState] = [:]) -> [AgentRow] {
+        AgentStore.cards(from: files, now: now, states: states, home: "/Users/me", running: running).flatMap(\.agents)
+    }
+    private let subPath = "/r/p/s1/subagents/agent-a.jsonl"
+    /// A sub-agent that ended its turn while its job runs on, and the lead's file with Claude Code's word that it waits.
+    private func waitingFiles(idle: TimeInterval = 1200) -> [String: TrackedFile] {
+        var sub = tracked("/r/p/s1", idle: idle, started: idle + 300)
+        sub.info.turnEnded = true
+        sub.info.handedBack = "The sleep runs in the background. I'll reply once it ends."
+        sub.info.handedBackAt = sub.activity
+        sub.info.jobs = [BackgroundJob(id: "j", kind: .shell, name: "npm run dev", startedAt: sub.activity - 1, endsBy: nil)]
+        var main = tracked("/r/p/s1", main: true, idle: idle)
+        main.info.waitingAgents = ["a": sub.activity + 0.2]
+        return ["/r/p/s1.jsonl": main, subPath: sub]
+    }
+
+    // Claude Code said so: it ended its turn to wait on work of its own, and wakes when that ends.
+    func testASubAgentClaudeCodeSaysWaitsIsAtWork() {
+        let files = waitingFiles()
+        let row = subRows(files).first
+        XCTAssertEqual(row?.status, .working)
+        XCTAssertEqual(row?.step, "Waiting on npm run dev")
+        XCTAssertEqual(row?.activity, .running)
+        XCTAssertEqual(row?.isStalled, false)
+        XCTAssertEqual(row?.handsBack, false)
+        XCTAssertEqual(row?.elapsed, 1500)
+        // Its job's end already read, or its start never: what it waits on goes unnamed.
+        var unnamed = files
+        unnamed[subPath]!.info.jobs = []
+        XCTAssertEqual(subRows(unnamed).first?.step, "Waiting on its background work")
+    }
+
+    // Woken by its work's end, it goes by the usual rules and its own step, but its interim words
+    // never pass for a hand-back: not done until it answers.
+    func testAWokenSubAgentIsNotDoneUntilItAnswers() {
+        var woken = waitingFiles()
+        woken[subPath]!.info.turnEnded = false
+        woken[subPath]!.info.lastStep = "Read cart.ts"
+        woken[subPath]!.info.openTools = [OpenTool(id: "t", tool: "Read", input: [:])]
+        woken[subPath]!.info.lastActivity = now.addingTimeInterval(-30)
+        // The lead's record says idle, which would call a row silent ten seconds done.
+        let idle = ["s1": SessionState(activity: .idle)]
+        XCTAssertEqual(subRows(woken, states: idle).first?.status, .working)
+        XCTAssertEqual(subRows(woken).first?.step, "Read cart.ts")
+        woken[subPath]!.info.lastActivity = now.addingTimeInterval(-200)
+        XCTAssertEqual(subRows(woken).first?.status, .quiet)
+        woken[subPath]!.info.asking = true
+        XCTAssertEqual(subRows(woken).first?.status, .needsYou)
+    }
+
+    func testASubAgentStopsWaitingOnceItIsBack() {
+        // Claude Code said it finished: what it said is its hand-back.
+        var finished = waitingFiles()
+        finished["/r/p/s1.jsonl"]!.info.waitingAgents = [:]
+        XCTAssertEqual(subRows(finished).first?.status, .done)
+        XCTAssertEqual(subRows(finished).first?.handsBack, true)
+        // It answered after the notice: back, whether or not the next notice was read.
+        var answered = waitingFiles()
+        answered[subPath]!.info.handedBackAt = answered[subPath]!.activity + 1
+        XCTAssertEqual(subRows(answered).first?.status, .done)
+        // Thirty minutes on, the work is taken for something left running on purpose.
+        XCTAssertEqual(subRows(waitingFiles(idle: BackgroundJobs.longAfter + 60)).first?.status, .done)
+        // A closed session wakes nobody.
+        XCTAssertEqual(subRows(waitingFiles(), running: [:]).first?.status, .done)
+        XCTAssertEqual(subRows(waitingFiles(), running: ["s1": now - 3600]).first?.status, .working)
+    }
+
+    // Still waiting past the keep setting, its interim words seen before the launch: it stays listed.
+    func testASubAgentWaitingOutstaysTheKeepSetting() {
+        var files = waitingFiles()
+        files[subPath]!.seenAt = files[subPath]!.activity
+        XCTAssertEqual(subRows(files).map(\.status), [.working])
+    }
+
+    // A job the lead started is the lead's: a finished sub-agent beside it has handed back.
+    func testAJobOfTheLeadKeepsNoSubAgentWaiting() {
+        var main = tracked("/r/p/s1", main: true, idle: 60)
+        main.info.jobs = [job]
+        var sub = tracked("/r/p/s1", idle: 60)
+        sub.info.turnEnded = true
+        sub.info.handedBackAt = sub.activity
+        let files = ["/r/p/s1.jsonl": main, "/r/p/s1/subagents/agent-a.jsonl": sub]
+        let row = AgentStore.cards(from: files, now: now, home: "/Users/me").flatMap(\.agents).first
+        XCTAssertEqual(row?.status, .done)
+        XCTAssertNil(row?.waitingOn)
+    }
+
+    // MARK: Library
+
+    private func library(since: Date = Date()) throws -> LibraryStore {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("agent-valley-lib-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return try LibraryStore(database: folder.appendingPathComponent("library.sqlite"), now: { since })
+    }
+
+    private func stamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    /// A sub-agent that was asked something and handed back at `back`, with its meta file and its parent's title.
+    @discardableResult
+    private func writeHandBack(at back: Date, in store: AgentStore, cwd: String = "/Users/me/web-app") throws -> String {
+        let prompt = #"{"type":"user","timestamp":"\#(stamp(back.addingTimeInterval(-60)))","cwd":"\#(cwd)","message":{"role":"user","content":"Find auth files"}}"#
+        let answer = #"{"type":"assistant","timestamp":"\#(stamp(back))","cwd":"\#(cwd)","message":{"model":"claude-haiku-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"Found three."}]}}"#
+        let path = store.root + "/proj/s1/subagents/agent-a1.jsonl"
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try Data((prompt + "\n" + answer + "\n").utf8).write(to: URL(fileURLWithPath: path))
+        try Data(#"{"agentType":"Explore","description":"Find auth files in the web app"}"#.utf8)
+            .write(to: URL(fileURLWithPath: store.root + "/proj/s1/subagents/agent-a1.meta.json"))
+        try Data((#"{"type":"ai-title","aiTitle":"Fix the login"}"# + "\n").utf8).write(to: URL(fileURLWithPath: store.root + "/proj/s1.jsonl"))
+        for file in [path, store.root + "/proj/s1.jsonl"] {
+            try FileManager.default.setAttributes([.modificationDate: back], ofItemAtPath: file)
+        }
+        return path
+    }
+
+    private func newStore(like old: AgentStore, library: LibraryStore) -> AgentStore {
+        AgentStore(root: URL(fileURLWithPath: old.root), library: library)
+    }
+
+    // A hand-back must reach the library whole, filed under its session's book, or it is lost when the panel forgets it.
+    func testAHandBackBecomesAChapter() throws {
+        let library = try library()
+        let store = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        let path = try writeHandBack(at: Date(), in: store)
+        store.ingest(path: path)
+        let chapters = library.chapters(session: "s1")
+        XCTAssertEqual(chapters.count, 1)
+        XCTAssertEqual(chapters.first?.agent, path)
+        XCTAssertEqual(chapters.first?.title, "Find auth files in the web app")
+        XCTAssertEqual(chapters.first?.asked, "Find auth files")
+        XCTAssertEqual(chapters.first?.text, "Found three.")
+        XCTAssertEqual(chapters.first?.folder, "/Users/me/web-app")
+        XCTAssertEqual(chapters.first?.type, "Explore")
+        XCTAssertEqual(library.books().first?.title, "Fix the login")
+    }
+
+    // The person must still be told of a hand-back they never opened, though the app was closed and reopened since.
+    func testAnUnreadHandBackIsStillNewAfterARelaunch() throws {
+        let library = try library(since: Date().addingTimeInterval(-3 * 3600))
+        let first = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        // Two hours old: past the walk's window, inside the hold, so only the library can lead rescan to it.
+        let path = try writeHandBack(at: Date().addingTimeInterval(-7200), in: first)
+        first.ingest(path: path)
+        let second = newStore(like: first, library: library)
+        second.rescan()
+        let row = second.cards(now: Date()).flatMap(\.agents).first
+        XCTAssertEqual(row?.awaitsLook, true)
+    }
+
+    // A look must outlive the app, or every relaunch would call the same hand-back new again.
+    func testASeenMarkSurvivesARelaunch() throws {
+        let library = try library(since: Date().addingTimeInterval(-3 * 3600))
+        let first = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        let path = try writeHandBack(at: Date().addingTimeInterval(-3600), in: first)
+        first.ingest(path: path)
+        let looked = Date().addingTimeInterval(-60)
+        library.saw(agents: [path], at: looked)
+        let second = newStore(like: first, library: library)
+        second.ingest(path: path)
+        XCTAssertEqual(second.files[path]?.seenAt?.timeIntervalSince1970 ?? 0, looked.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    // What was handed back before the library existed was there before anyone could look, so it is not news.
+    func testHandBacksFromBeforeTheLibraryCountAsSeen() throws {
+        // The library's clock is ahead of the app's launch, so only the library's date can call this old.
+        let library = try library(since: Date().addingTimeInterval(3600))
+        let store = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        let path = try writeHandBack(at: Date(), in: store)
+        store.ingest(path: path)
+        XCTAssertNotNil(store.files[path]?.seenAt)
+    }
+
+    // A look at a row the store no longer tracks still counts, or its chapter stays new forever.
+    func testSeeingAnUntrackedAgentStillMarksTheLibrary() throws {
+        let library = try library(since: Date().addingTimeInterval(-3 * 3600))
+        let first = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        let path = try writeHandBack(at: Date().addingTimeInterval(-3600), in: first)
+        first.ingest(path: path)
+        let fresh = newStore(like: first, library: library)
+        fresh.saw([path], at: Date())
+        // The store's queue is serial: this callback runs after the block `saw` queued.
+        let settled = expectation(description: "store settled")
+        fresh.introduce(start("s3")) { _ in settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        XCTAssertTrue(library.unseenAgents(since: Date().addingTimeInterval(-86400)).isEmpty)
+    }
+
+    /// Runs git in `folder`, cut off from the person's own git settings.
+    private func git(_ arguments: [String], in folder: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-C", folder.path, "-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments
+        process.environment = ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "git \(arguments.joined(separator: " "))")
+    }
+
+    // A removed worktree is routine; the project it belonged to still stands, so its shelf must stay, and nothing may count down to delete it.
+    func testALiveWorktreesShelfOutlivesTheWorktree() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("agent-valley-git-" + UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        try git(["init", "-q", "app"], in: base)
+        let repo = base.appendingPathComponent("app"), side = base.appendingPathComponent("side")
+        try git(["commit", "-q", "--allow-empty", "-m", "start"], in: repo)
+        try git(["remote", "add", "origin", "https://github.com/me/app"], in: repo)
+        try git(["worktree", "add", "-q", side.path], in: repo)
+        let library = try library()
+        let live = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        live.ingest(path: try writeHandBack(at: Date(), in: live, cwd: side.path))
+        try FileManager.default.removeItem(at: side)
+        let places = library.places()
+        let shelves = Library.shelves(library.books(), home: "/Users/me", checkouts: places.checkouts, remotes: places.remotes)
+        let swept = Library.sweep(shelves, missing: library.missing(), now: Date(), exists: FileManager.default.fileExists(atPath:))
+        XCTAssertEqual(swept.shown.map(\.key), ["git:github.com/me/app"])
+        XCTAssertTrue(swept.set.isEmpty)
+        XCTAssertTrue(swept.delete.isEmpty)
+    }
+
+    // A hand-back the library could not write must stay in hand and go in on the next read, or it is lost for good.
+    func testAHandBackTheLibraryCouldNotTakeIsTriedAgain() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("agent-valley-lib-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let library = try LibraryStore(database: folder.appendingPathComponent("library.sqlite"))
+        let live = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        let path = try writeHandBack(at: Date(), in: live)
+        // No room for the journal a write needs: the folder is closed to writing.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        live.ingest(path: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertTrue(library.chapters(session: "s1").isEmpty)
+        live.ingest(path: path)
+        XCTAssertEqual(library.chapters(session: "s1").map(\.text), ["Found three."])
+    }
+
+    // A hand-back made while the app was closed never moves again, so the launch must go and read it: kept in the library, and new on the panel.
+    func testAHandBackMadeWhileClosedIsKeptAndNewAtLaunch() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("agent-valley-lib-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("library.sqlite")
+        do {
+            // The last run: made four hours ago, backfilled, last seen running three hours ago.
+            let before = try LibraryStore(database: file, now: { Date().addingTimeInterval(-4 * 3600) })
+            before.markBackfilled()
+            before.markAlive(at: Date().addingTimeInterval(-3 * 3600))
+        }
+        let library = try LibraryStore(database: file)
+        let launched = AgentStore(root: URL(fileURLWithPath: store.root), library: library)
+        // An hour old: past the walk's window, and no store was running to see it.
+        try writeHandBack(at: Date().addingTimeInterval(-3600), in: launched)
+        let shown = expectation(description: "the row awaits a look")
+        let watch = launched.$sessions.sink { cards in
+            if cards.flatMap(\.agents).contains(where: \.awaitsLook) { shown.fulfill() }
+        }
+        defer { watch.cancel() }
+        LibraryBackfill.run(root: URL(fileURLWithPath: launched.root), into: library, ledger: nil) { launched.readUnread() }
+        wait(for: [shown], timeout: 10)
+        XCTAssertEqual(library.chapters(session: "s1").map(\.text), ["Found three."])
+        XCTAssertEqual(library.books().first?.title, "Fix the login")
     }
 }

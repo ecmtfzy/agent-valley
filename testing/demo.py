@@ -59,9 +59,10 @@ SESSIONS = {
 IDS = {name: f"00000000-0000-4000-8000-{index:012d}" for index, name in enumerate(SESSIONS, 1)}
 
 # What Claude Code's own record says of each session. "deps" says busy while its transcript has
-# been silent for twelve minutes: the quiet case that stays listed.
+# been silent for twelve minutes: the quiet case that stays listed. Every session has one: a
+# closed session in a folder that is not there, as all of these are, has no card.
 RECORDS = [("checkout", "busy"), ("login", "waiting"), ("migrate", "waiting"), ("deploy", "waiting"), ("deps", "busy"),
-           ("readme", "idle")]
+           ("readme", "idle"), ("links", "idle")]
 
 STEPS = [
     ("Read", {"file_path": "/Users/demo/shop-web/src/cart/total.ts"}),
@@ -108,6 +109,26 @@ def append(path, *lines):
             file.write(json.dumps(line) + "\n")
 
 
+# Real sub-agent prompts run long: these fill the Asked box past its height cap.
+MAP_PROMPT = """Find every place in shop-web that creates, confirms or refunds a payment. Start from src/checkout/index.tsx and follow the imports; the Stripe calls are wrapped in src/payments/, but a few pages still call the SDK directly.
+
+For each call site, write down the file, the function, and whether it passes the cart total in cents or in dollars. The last bug came from one caller sending dollars to a function that expects cents.
+
+Do not change any code. Report the list as a table, and mark the callers that skip src/payments/ so we can move them over later."""
+
+PLAN_PROMPT = """Read src/cart/tax.ts and the tests next to it. We round each line item's tax before adding them up, and the totals on the receipt drift by a cent or two on carts with many cheap items.
+
+Decide where the rounding should happen. Compare rounding per line, rounding once at the subtotal, and rounding once at the grand total. For each, say what a cart of twelve items at 1.99 with 7.25 percent tax would come to, and which one matches what the payment provider charges.
+
+Do not change any code. Answer with your pick first, then the reasons, then the files that would need to change, one per line."""
+
+PLAN_ANSWER = """Round once at the total, not per line.
+Per-line rounding adds up to a cent or two on a cart of twelve cheap items.
+The payment provider rounds the grand total once, so that is the number to match.
+Files to change: src/cart/tax.ts and src/cart/tax.test.ts.
+Receipt totals in src/receipt/format.ts need no change."""
+
+
 def prompt(name, text, ago):
     _, cwd, branch, _, _ = SESSIONS[name]
     return {"type": "user", "timestamp": stamp(ago), "cwd": cwd, "gitBranch": branch, "entrypoint": "cli",
@@ -146,23 +167,32 @@ def start(home):
     for name, (_, _, _, _, title) in SESSIONS.items():
         append(transcript(home, name), {"type": "ai-title", "aiTitle": title})
 
+    # Its task list, as TaskCreate and TaskUpdate write it: two done, one under way, two to do.
+    to_do = ["Map the payment call sites", "Plan the tax rounding fix", "Split checkout into step pages",
+            "Write cart total tests", "Run the cart tests"]
+    tasks = []
+    for n, subject in enumerate(to_do, 1):
+        tasks += [call("checkout", "TaskCreate", {"subject": subject, "description": subject}, f"t{n}", 189),
+                  dict(result(f"t{n}", ago=189), toolUseResult={"task": {"id": str(n), "subject": subject}})]
+    for n, (task, status) in enumerate([("1", "completed"), ("2", "completed"), ("3", "in_progress")]):
+        tasks += [call("checkout", "TaskUpdate", {"taskId": task, "status": status}, f"u{n}", 25), result(f"u{n}", ago=25)]
     append(transcript(home, "checkout"),
-           prompt("checkout", "Split the checkout page into steps and keep the totals right.", 190),
-           call("checkout", "Agent", {"description": "Map payment call sites"}, "c1", 180), result("c1", ago=179),
+           prompt("checkout", "Split the checkout page into steps and keep the totals right.", 190), *tasks[:10],
+           call("checkout", "Agent", {"description": "Map payment call sites"}, "c1", 180), result("c1", ago=179), *tasks[10:],
            call("checkout", "Read", {"file_path": "/Users/demo/shop-web/src/checkout/index.tsx"}, "c2", 20))
     subagents = os.path.join(os.path.dirname(transcript(home, "checkout")), IDS["checkout"], "subagents")
     moving = {transcript(home, "checkout"): ("claude-opus-5-5", "c2")}
     for agent, kind, task, model in [("map", "Explore", "Map payment call sites", "claude-haiku-5-5"),
                                      ("tests", "general-purpose", "Write cart total tests", "claude-sonnet-5-5")]:
         path = os.path.join(subagents, f"agent-{agent}.jsonl")
-        append(path, prompt("checkout", task, 170), call("checkout", "Grep", {"pattern": "PaymentIntent"}, f"{agent}0", 15, model))
+        append(path, prompt("checkout", MAP_PROMPT if agent == "map" else task, 170), call("checkout", "Grep", {"pattern": "PaymentIntent"}, f"{agent}0", 15, model))
         with open(path[:-len(".jsonl")] + ".meta.json", "w") as file:
             json.dump({"agentType": kind, "description": task}, file)
         moving[path] = (model, f"{agent}0")
     plan = os.path.join(subagents, "agent-plan.jsonl")
-    append(plan, prompt("checkout", "Plan the tax rounding fix", 175),
+    append(plan, prompt("checkout", PLAN_PROMPT, 175),
            call("checkout", "Read", {"file_path": "/Users/demo/shop-web/src/cart/tax.ts"}, "p1", 160), result("p1", ago=158),
-           say("checkout", "Round per line, then sum.", 150))
+           say("checkout", PLAN_ANSWER, 150))
     with open(plan[:-len(".jsonl")] + ".meta.json", "w") as file:
         json.dump({"agentType": "Plan", "description": "Plan the tax rounding fix"}, file)
     # Stands still on a command no other agent runs, so a request for it matches this row alone.

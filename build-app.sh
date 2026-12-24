@@ -59,6 +59,10 @@ cp AgentValleyCrew.ttf "$APP/Contents/Resources/"
 cp signs/*.png "$APP/Contents/Resources/"
 # The crew's voices: what each says when someone waits, when work is done, and on the way out and back.
 cp -R sounds/crew "$APP/Contents/Resources/crew"
+# Ours, Sparkle's and IBM Plex's licenses, which MIT and the OFL ask to travel with every copy;
+# Settings, About opens it. The crew's font draws its name tags' letters from IBM Plex Mono.
+{ cat LICENSE; printf '\n\n---\n\nSparkle (https://sparkle-project.org), bundled for updates:\n\n'; cat .build/artifacts/sparkle/Sparkle/LICENSE
+  printf '\n\n---\n\nAgentValleyCrew.ttf, the crew font, has the letters of its name tags from IBM Plex Mono and is licensed under the SIL Open Font License 1.1:\n\n'; cat testing/fonts/OFL.txt; } > "$APP/Contents/Resources/Licenses.txt"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -76,9 +80,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.6</string>
+	<string>0.3.35</string>
 	<key>CFBundleVersion</key>
-	<string>25</string>
+	<string>54</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>
@@ -96,7 +100,7 @@ if [ -n "${SPARKLE_FEED:-}" ]; then
     plutil -insert SUFeedURL -string "$SPARKLE_FEED" "$INFO"
     plutil -insert SUPublicEDKey -string "${SPARKLE_KEY:?SPARKLE_FEED needs SPARKLE_KEY, the public update key}" "$INFO"
     plutil -insert SUEnableAutomaticChecks -bool YES "$INFO"
-    plutil -insert SUScheduledCheckInterval -integer 86400 "$INFO"
+    plutil -insert SUScheduledCheckInterval -integer 3600 "$INFO"
     plutil -insert SUEnableSystemProfiling -bool NO "$INFO"
     plutil -insert SUAutomaticallyUpdate -bool NO "$INFO"
 fi

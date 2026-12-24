@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import AppKit
 import SwiftUI
 import XCTest
@@ -136,7 +137,7 @@ final class FormatTests: XCTestCase {
         XCTAssertTrue(Format.intro(shortcut: .n).contains("⌃ ⌥ ⌘ N"))
         XCTAssertFalse(Format.intro(shortcut: nil).contains("⌘"))
         // And where the marks are explained, in place of a page of them.
-        XCTAssertTrue(Format.intro(shortcut: nil).contains("The ? above explains the symbols."))
+        XCTAssertTrue(Format.intro(shortcut: nil).contains("Under the gear above, Symbols says what each picture means."))
         XCTAssertTrue(Format.intro(shortcut: nil).contains("mascot"))
     }
 
@@ -144,7 +145,7 @@ final class FormatTests: XCTestCase {
     // "It closes when you move away" stood on it meanwhile: four of thirteen testers watched
     // it not close. The line says what the panel does this once, then how to open it again.
     func testTheIntroSaysWhyThePanelIsStillOpen() {
-        XCTAssertEqual(Format.intro(shortcut: nil), "This panel shows what your agents are doing, and when one needs you. It opened by itself this once: point at it, then move away, and it closes. To open it again, point at the mascot at the top of the screen. The ? above explains the symbols.")
+        XCTAssertEqual(Format.intro(shortcut: nil), "This panel shows what your agents are doing, and when one needs you. It opened by itself this once: point at it, then move away, and it closes. To open it again, point at the mascot at the top of the screen. Under the gear above, Symbols says what each picture means.")
         // What the app is for comes first. It used to be said only on the last page of the
         // settings: five of thirteen testers went through the pages to find out.
         XCTAssertTrue(Format.intro(shortcut: .a).hasPrefix("This panel shows what your agents are doing, and when one needs you."))
@@ -177,7 +178,7 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.limitsProvider(.codex), "Codex")
         XCTAssertEqual(Format.limitsReason(.offline, provider: .codex), "Codex account limits are unavailable. Open Codex to check your account. It tries again every 5 minutes.")
         XCTAssertEqual(Format.limitsReason(.noAnswer, provider: .codex), "Codex did not respond. It tries again every 5 minutes.")
-        for failure in [LimitsFailure.noLogin, .loginExpired, .offline, .refused(500), .unreadable, .noAnswer] {
+        for failure in [LimitsFailure.noLogin, .notSubscribed, .loginExpired, .offline, .refused(500), .unreadable, .noAnswer] {
             let reason = Format.limitsReason(failure, provider: .codex)
             XCTAssertFalse(reason.contains("Claude"))
             XCTAssertFalse(reason.contains("anthropic"))
@@ -354,6 +355,13 @@ final class FormatTests: XCTestCase {
         XCTAssertNil(Format.waited(nil))
     }
 
+    // The island's alert says whose work waits and on what, in one line.
+    func testTheAlertNamesTheWorkAndItsStep() {
+        XCTAssertEqual(Format.alertLine(name: "Deploy preview build", step: "Bash git push origin preview"),
+                       "Deploy preview build · Bash git push origin preview")
+        XCTAssertEqual(Format.alertLine(name: "Fix login", step: ""), "Fix login")
+    }
+
     // Read out in words: "4m" is read as four metres.
     func testTheWaitIsReadOutInWords() {
         XCTAssertEqual(Format.waitedAloud(1), "waiting 1 second")
@@ -389,6 +397,9 @@ final class FormatTests: XCTestCase {
     func testASettledRequestSaysHowItEnded() {
         XCTAssertEqual(Format.settled(.answered(.allow)), "Allowed once")
         XCTAssertEqual(Format.settled(.answered(.deny)), "Denied")
+        XCTAssertEqual(Format.settled(.answered(.allow), tool: "ExitPlanMode"), "Approved")
+        XCTAssertEqual(Format.settled(.answered(.deny), tool: "ExitPlanMode"), "Kept planning")
+        XCTAssertEqual(Format.settled(.answered(.allow), tool: "Bash"), "Allowed once")
         // The option's label is the request's text: beside the app's word, never inside it.
         XCTAssertEqual(Format.settled(.answered(.option("Red"))), "Answered")
         XCTAssertEqual(Format.settledDetail(.answered(.option("Red")), tool: "AskUserQuestion"), "Red")
@@ -612,6 +623,16 @@ final class FormatTests: XCTestCase {
                        "https://github.com/morsechimwai/agent-valley/issues/new?template=bug_report.yml&macos=macOS%2026.0.1,%20Mac15,6")
     }
 
+    // The report also says how the built-in display's top edge is cut, so a Mac with an island
+    // instead of a notch tells us its numbers. What AppKit does not give is left out.
+    func testReportABugDescribesTheTopOfTheScreen() {
+        XCTAssertEqual(Format.screenReport(frame: CGRect(x: 0, y: 0, width: 1512, height: 982), inset: 32, gap: 185,
+                                           cutout: CGRect(x: 663.5, y: 950, width: 185, height: 32), safeAperture: false),
+                       "screen 1512x982 at 0,0 inset 32 gap 185 cutout 663.5,950 185x32 aperture no")
+        XCTAssertEqual(Format.screenReport(frame: CGRect(x: -1728, y: 120, width: 1728, height: 1117), inset: 0, gap: nil, cutout: nil, safeAperture: nil),
+                       "screen 1728x1117 at -1728,120 inset 0")
+    }
+
     // A session can wait on a question it wrote down, or on a prompt in its terminal that leaves
     // no trace. Only the first has words to show; the second says where to look, and its last
     // step is not dressed up as the question.
@@ -641,6 +662,8 @@ final class FormatTests: XCTestCase {
     func testAWaitSaysWhereToAnswerOnce() {
         XCTAssertNil(WayToAnswer.words(appKnown: true))
         XCTAssertEqual(WayToAnswer.words(appKnown: false), "Answer in the terminal.")
+        // Until the plugin is in, the card also points to where it goes in.
+        XCTAssertEqual(Format.answerHereNextTime, "Answer here next time")
     }
 
     // What the line under a card's name says when the pointer rests on it: where the session runs.
@@ -656,17 +679,24 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.place(apart), "web-app feat/dashboard (worktree)")
     }
 
-    // The app asks the person to run a command it will not run itself: it never writes into
-    // ~/.claude. Nine of thirteen testers stopped at the bare command. Before it now stands
-    // what the plugin does, and around it the two things to do, in order.
+    // Nine of thirteen testers stopped at the bare command. Before it now stands what the plugin
+    // does, a button that runs it when pressed, and the one step left after.
     func testTheInstallCommandComesWithWhatItDoesAndWhatToDo() {
-        XCTAssertEqual(Format.pluginWhat, "The plugin is inside this app, and the command points Claude Code at it. It adds two hooks to Claude Code: each permission prompt and question is handed to this app, and while you're Away with your phone paired, a finished turn waits here for your next message. All on this Mac only. With the app closed or this switch off, Claude Code asks in the terminal and ends its turns as before.")
-        XCTAssertEqual(Format.installSteps.run, "1. Copy this and run it in a terminal: the Terminal app, or wherever you start Claude Code.")
-        XCTAssertEqual(Format.installSteps.restart, "2. Start Claude Code again. Sessions that were already open do not have the plugin.")
+        XCTAssertEqual(Format.pluginWhat, "The plugin is inside this app, and installing it points Claude Code at it. It adds hooks to Claude Code: each permission prompt and question is handed to this app, and each new session and sub-agent learns which of us it is. All on this Mac only. With the app closed or this switch off, Claude Code asks in the terminal as before.")
+        // Crew names ride on the same socket, and only a new session hears them.
+        XCTAssertEqual(Format.crewNamesCaption, "Your sessions hand work to Judy, Faye and Felix by name and get it back the same way. Needs Answer from the notch. Starts with the next session you open.")
+        // The tags say what copying does to them, and that a terminal opened before the font shows none.
+        XCTAssertEqual(Format.nameTagsCaption, "Claude writes our names as small tags with our faces. Copied out of the terminal, each tag turns into three boxes. Needs Crew in the terminal. Starts with the next terminal you open.")
+        XCTAssertEqual(Format.installButton, "Install the plugin")
+        XCTAssertEqual(Format.installSteps.run, "Install runs this command for you. Or copy it and run it in a terminal yourself: the Terminal app, or wherever you start Claude Code.")
+        XCTAssertEqual(Format.installSteps.restart, "Then start Claude Code again. Sessions that were already open do not have the plugin.")
+        XCTAssertEqual(Format.installResult(.installed), "Installed, and the switch is on.")
+        XCTAssertEqual(Format.installResult(.noClaude), "Couldn't find Claude Code's claude command. Copy the command and run it in a terminal.")
+        XCTAssertEqual(Format.installResult(.failed("it took over a minute")), "Couldn't install: it took over a minute. Copy the command and run it in a terminal.")
         XCTAssertEqual(Format.marketplaceNote, "In the command, \u{201C}marketplace\u{201D} is Claude Code's word for a list of plugins. Nothing is bought.")
-        // Before the switch is on, the caption says there is something to read behind it.
-        XCTAssertTrue(Format.answersCaption(on: false).hasSuffix(" Needs a plugin that comes with this app: switch on to read what it does and how to install it."))
-        XCTAssertFalse(Format.answersCaption(on: true).contains("Needs a plugin"))
+        // Until the plugin is in, the caption says it is needed, and where it goes in.
+        XCTAssertTrue(Format.answersCaption(installed: false).hasSuffix(" Needs a plugin that comes with this app: install it below."))
+        XCTAssertFalse(Format.answersCaption(installed: true).contains("Needs a plugin"))
         // The way out reads as a way out, not as word that a plugin is already in.
         XCTAssertEqual(Format.removePlugin, "How to remove the plugin")
     }
@@ -686,20 +716,13 @@ final class FormatTests: XCTestCase {
     func testWhatIsSaidOfThePluginIsWhatItDoes() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("plugin/notch-answers")
         let hooks = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("hooks/hooks.json"))) as? [String: Any])
-        // Two hooks, on permission requests and on Stop, and each runs its one script.
+        // Permission requests and the two starts that ask for names, each with its one script.
         let events = try XCTUnwrap(hooks["hooks"] as? [String: Any])
-        XCTAssertEqual(Set(events.keys), ["PermissionRequest", "Stop"])
-        for name in ["ask.sh", "stop.sh"] {
+        XCTAssertEqual(Set(events.keys), ["PermissionRequest", "SessionStart", "SubagentStart"])
+        for name in ["ask.sh", "intro.sh"] {
             let script = try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
             // To this app's own socket on this Mac, and to no address on a network.
-            if name == "stop.sh" {
-                XCTAssertTrue(script.contains(#"DIR="$HOME/Library/Application Support/AgentValley""#), name)
-                XCTAssertTrue(script.contains(#"SOCK="$DIR/answers.sock""#), name)
-                // "while you're Away": with no flag from the app, the turn ends as before.
-                XCTAssertTrue(script.contains(#"[ -e "$DIR/away" ] || exit 0"#), name)
-            } else {
-                XCTAssertTrue(script.contains(#"SOCK="$HOME/Library/Application Support/AgentValley/answers.sock""#), name)
-            }
+            XCTAssertTrue(script.contains(#"SOCK="$HOME/Library/Application Support/AgentValley/answers.sock""#), name)
             XCTAssertTrue(script.contains(#"--unix-socket "$SOCK""#), name)
             XCTAssertEqual(script.components(separatedBy: "http").count - 1, 1, "\(name): one address, the one spoken over the socket")
             // With no socket there, as when the app is closed or the switch is off, it says nothing.
@@ -714,21 +737,19 @@ final class FormatTests: XCTestCase {
     func testTheAppsOwnWordsArePlainOnes() {
         // "marks" was taken for scores.
         XCTAssertEqual(Format.legendTitle, "What the symbols mean")
-        XCTAssertEqual(Format.legendHelp(showing: false), "What the symbols mean")
-        XCTAssertEqual(Format.legendHelp(showing: true), "Hide what the symbols mean")
         // "turn": how long it has worked, since when. Cut to what a reader needs on 2026-10-15.
         XCTAssertEqual(Format.timeCaption, "The time on a row is how long it has worked on its last task, or how long it has been quiet or waiting.")
         XCTAssertEqual(Format.timeHelp, "How long it has been working since it was last given something to do, or how long it has been quiet or waiting")
         // "Used anyway once more than eight are listed."
         // "It allows only what it can show in full": who allows, and how much is in full.
-        XCTAssertEqual(Format.answersCaption(on: true), "Shows permission prompts and questions here, with buttons to answer. You can allow a request here only when the panel can show all of it, such as a short command.")
+        XCTAssertEqual(Format.answersCaption(installed: true), "Shows permission prompts and questions here, with buttons to answer. The terminal still asks too. You can allow a request here only when the panel can show all of it, such as a short command.")
         // "Put this away": a phrasal verb.
         XCTAssertEqual(Format.hideRequestHelp, "Removes this from the panel without answering it. It still waits in the terminal.")
         // "once the shortcut has opened the panel" read as "one time".
         XCTAssertEqual(Format.keysCaption, "Keys that work after the shortcut has opened the panel:")
         // "unfold", "this", and "deny, or skip" with no word on which of the two.
         let keys = Dictionary(uniqueKeysWithValues: Format.keys.map { ($0.key, $0.does) })
-        XCTAssertEqual(keys["d"], "expand done agents")
+        XCTAssertEqual(keys["d"], "open or close the book")
         XCTAssertEqual(keys["i"], "expand idle sessions")
         XCTAssertEqual(keys["?"], "this list of keys")
         XCTAssertEqual(keys["⌘⌫"], "deny (skip a question)")
@@ -737,10 +758,10 @@ final class FormatTests: XCTestCase {
         // One sentence each since 2026-10-15: the order of the mascot's choice and when each
         // colour takes over were more than a reader needs.
         XCTAssertEqual(Format.barMascotCaption, "The mascot on the bar is the agent to look at first.")
-        XCTAssertEqual(Format.barCaption, "The number on the bar: red is how many agents need you, white how many are working, grey how many are quiet.")
-        XCTAssertEqual(Format.waitCaption, "Once an agent has waited a minute for you, the longest wait shows in red where the ring is.")
+        XCTAssertEqual(Format.legendCaption, "The person shows the kind of agent, its pose how it is doing, and what it holds the tool it is using.")
+        XCTAssertEqual(Format.waitCaption, "After a minute of waiting, the longest wait shows in red in the ring's place.")
         XCTAssertEqual(Format.ringCaption, "Outer ring: Claude weekly usage. Inner ring: Codex 5-hour usage, or weekly usage when no 5-hour limit is available. Yellow at 80%. A dashed ring means usage is unknown.")
-        XCTAssertEqual(Format.beatCaption, "While an agent waits for you, the bar glows red every few seconds, until you open the panel.")
+        XCTAssertEqual(Format.beatCaption, "While one waits for you, the bar glows red every few seconds until you open the panel.")
         // A label that was half a sentence, and "your login", which could have been a password.
         XCTAssertEqual(Format.keepTitle, "Keep idle and done listed for")
         XCTAssertEqual(Format.limitsCaption, "Uses your Claude Code login to check usage with Anthropic. If it expires, the installed Claude Code app tries to renew it. AgentValley does not store your login or start a conversation.")
@@ -782,14 +803,14 @@ final class FormatTests: XCTestCase {
     // A release checks for updates from the start, with no switch turned on first: the promise
     // says so there, and only there.
     func testReadOnlyMentionsUpdatesOnlyWhenOn() {
-        let old = "Reads session files, and which Superset workspace a session is in. Never writes to them. Answering requests, checking plan limits online and showing a session's tab stay off until you turn on their switch; each switch says what it does."
+        let old = "Reads session files and checks which Superset workspace a session is in. It never writes to those files. Install the plugin runs Claude Code's own command when you press it. Answering requests requires hooks. Checking plan limits online and showing a session's tab stay off until you turn on their switch."
         XCTAssertEqual(Format.readOnly(updates: false), old)
-        XCTAssertEqual(Format.readOnly(updates: true), old + " It asks GitHub once a day if there's a new version; that switch starts on.")
+        XCTAssertEqual(Format.readOnly(updates: true), old + " It asks GitHub once an hour if there's a new version, and sends us one anonymous count a day; both switches start on.")
     }
 
     func testUpdateLines() {
         XCTAssertEqual(Format.updatesTitle, "Check for updates")
-        XCTAssertEqual(Format.updatesCaption, "Once a day we look on GitHub. Nothing gets installed until you say so.")
+        XCTAssertEqual(Format.updatesCaption, "Once an hour we look on GitHub. Nothing gets installed until you say so.")
         XCTAssertEqual(Format.checkNow, "Check now")
         XCTAssertEqual(Format.updateWaiting(version: "0.2.1"), "Version 0.2.1 came in.")
         XCTAssertEqual(Format.updateLook, "Have a look")
@@ -799,10 +820,10 @@ final class FormatTests: XCTestCase {
     // that reads the Keychain and goes online: six of thirteen testers caught it, one nearly
     // left over it. The promise now holds with every switch on, and names what is behind one.
     func testThePromiseHoldsWithEverySwitchOn() {
-        XCTAssertEqual(Format.readOnly(updates: false), "Reads session files, and which Superset workspace a session is in. Never writes to them. Answering requests, checking plan limits online and showing a session's tab stay off until you turn on their switch; each switch says what it does.")
+        XCTAssertEqual(Format.readOnly(updates: false), "Reads session files and checks which Superset workspace a session is in. It never writes to those files. Install the plugin runs Claude Code's own command when you press it. Answering requests requires hooks. Checking plan limits online and showing a session's tab stay off until you turn on their switch.")
         XCTAssertFalse(Format.readOnly(updates: false).contains("Changes nothing"))
         // Each of those switches does say what it adds.
-        XCTAssertTrue(Format.answersCaption(on: false).contains("buttons to answer"))
+        XCTAssertTrue(Format.answersCaption(installed: false).contains("buttons to answer"))
         XCTAssertTrue(Format.tabCaption.hasPrefix("Asks Terminal, iTerm2 or Ghostty to show the session's own tab."))
     }
 
@@ -901,6 +922,29 @@ final class FormatTests: XCTestCase {
         }
     }
 
+    // A folded session shows the step of whichever row moved last and is not finished: while the
+    // lead waits on its helpers its own step is only "> Agent ...", which names no file.
+    func testASessionShowsTheStepOfItsLatestUnfinishedRow() {
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        func row(_ id: String, _ status: AgentStatus, _ step: String, _ at: Date?) -> AgentRow {
+            var info = AgentInfo()
+            info.lastStep = step
+            info.openTools = [OpenTool(id: "t", tool: "Edit", input: [:])]
+            info.lastActivity = at
+            return AgentRow(id: id, info: info, status: status, elapsed: 0)
+        }
+        let card = SessionCard(id: "s", project: "shop", branch: "", main: row("m", .working, "Agent Write cart tests", t.addingTimeInterval(-30)),
+                               agents: [row("a", .working, "Edit Cart.tsx", t.addingTimeInterval(-5)), row("b", .done, "Read x", t.addingTimeInterval(-1))],
+                               startedAt: t)
+        XCTAssertEqual(Format.sessionStep(card), "> Edit Cart.tsx")
+    }
+
+    func testASessionWithNoStepShowsNone() {
+        let cardWithEmptySteps = SessionCard(id: "s", project: "shop", branch: "", main: AgentRow(id: "m", info: AgentInfo(), status: .working, elapsed: 0),
+                                             agents: [], startedAt: Date())
+        XCTAssertNil(Format.sessionStep(cardWithEmptySteps))
+    }
+
     // MARK: Background jobs
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -950,25 +994,146 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.cardStatus(waiting), "needs you")
     }
 
-    // A folded session shows the step of whichever row moved last and is not finished: while the
-    // lead waits on its helpers its own step is only "> Agent ...", which names no file.
-    func testASessionShowsTheStepOfItsLatestUnfinishedRow() {
-        let t = Date(timeIntervalSince1970: 1_000_000)
-        func row(_ id: String, _ status: AgentStatus, _ step: String, _ at: Date?) -> AgentRow {
-            var info = AgentInfo()
-            info.lastStep = step
-            info.lastActivity = at
-            return AgentRow(id: id, info: info, status: status, elapsed: 0)
-        }
-        let card = SessionCard(id: "s", project: "shop", branch: "", main: row("m", .working, "Agent Write cart tests", t.addingTimeInterval(-30)),
-                               agents: [row("a", .working, "Edit Cart.tsx", t.addingTimeInterval(-5)), row("b", .done, "Read x", t.addingTimeInterval(-1))],
-                               startedAt: t)
-        XCTAssertEqual(Format.sessionStep(card), "> Edit Cart.tsx")
+    func testAHandBackIsSaidByWhoBroughtIt() {
+        XCTAssertEqual(Format.handedBack(type: "Explore"), "Faye handed back")
+        XCTAssertEqual(Format.handedBack(type: "general-purpose"), "Felix handed back")
+        XCTAssertEqual(Format.handedBack(type: ""), "Felix handed back")
+        XCTAssertEqual(Format.handedBack(type: "plan"), "Judy handed back")
+        XCTAssertEqual(Format.handedBack(type: "review-kit:code-reviewer"), "code-reviewer handed back")
     }
 
-    func testASessionWithNoStepShowsNone() {
-        let cardWithEmptySteps = SessionCard(id: "s", project: "shop", branch: "", main: AgentRow(id: "m", info: AgentInfo(), status: .working, elapsed: 0),
-                                             agents: [], startedAt: Date())
-        XCTAssertNil(Format.sessionStep(cardWithEmptySteps))
+    func testADoneLineIsTheTaskAndWhatCameBack() {
+        var info = AgentInfo()
+        info.task = "Map payment call sites"
+        info.type = "Explore"
+        info.handedBack = "## 14 call sites in 6 files.\n3 skip the retry wrapper."
+        info.handedBackAt = Date()
+        XCTAssertEqual(Format.doneLine(AgentRow(id: "a", info: info, status: .done, elapsed: 0)), "Map payment call sites → 14 call sites in 6 files.")
+        XCTAssertEqual(Format.handBackAloud(AgentRow(id: "a", info: info, status: .done, elapsed: 0)), "Faye handed back: 14 call sites in 6 files.")
+        // Handed in with no words.
+        info.handedBack = ""
+        XCTAssertEqual(Format.handBackText(info), "Handed back a result.")
+        // Stopped with nothing back: the task alone.
+        info.handedBackAt = nil
+        XCTAssertEqual(Format.doneLine(AgentRow(id: "a", info: info, status: .done, elapsed: 0)), "Map payment call sites")
+    }
+
+    func testTheFirstLineSkipsBlanksAndMarks() {
+        XCTAssertEqual(Format.firstLine("\n\n# Title\nrest"), "Title")
+        XCTAssertEqual(Format.firstLine("- **a** b"), "**a** b")
+        var info = AgentInfo()
+        info.handedBack = "## 14 call sites in 6 files.\n\n- 3 skip the retry wrapper.\nmore"
+        XCTAssertEqual(Format.handBackText(info), "14 call sites in 6 files.\n3 skip the retry wrapper.")
+        XCTAssertEqual(Format.handBackLine(info), "14 call sites in 6 files.")
+        info.handedBack = "Only one line."
+        XCTAssertEqual(Format.handBackText(info), "Only one line.")
+        XCTAssertEqual(Format.firstLine(String(repeating: "x", count: 50_000)).count, TranscriptReader.stepDetailLimit + 1)
+    }
+
+    func testHowLongAgoItCameBack() {
+        XCTAssertEqual(Format.handedBackAge(30), "just now")
+        XCTAssertEqual(Format.handedBackAge(240), "4m ago")
+        XCTAssertEqual(Format.handedBackAge(7300), "2h ago")
+    }
+
+    // A document in the book is named like a Markdown file, after its task.
+    func testADocumentIsNamedAfterItsTask() {
+        XCTAssertEqual(Format.docName(task: "Review Task 4", type: "general-purpose"), "review-task-4.md")
+        XCTAssertEqual(Format.docName(task: "Audit Mark.tsx", type: "general-purpose"), "audit-mark-tsx.md")
+        XCTAssertEqual(Format.docName(task: "  Fix: the *bold* bug!! ", type: "general-purpose"), "fix-the-bold-bug.md")
+        XCTAssertEqual(Format.docName(task: "", type: "Explore"), "explore.md")
+        XCTAssertEqual(Format.docName(task: "", type: ""), "handed-back.md")
+        XCTAssertEqual(Format.docName(task: "แก้บั๊ก Read all", type: "general-purpose"), "แก้บั๊ก-read-all.md")
+        // Long tasks are cut on a word, never mid-word or on a dash.
+        XCTAssertEqual(Format.docName(task: "Implement the frame that draws the whole look of the reel", type: "general-purpose"),
+                       "implement-the-frame-that-draws.md")
+        XCTAssertEqual(Format.docName(task: "https://example.com/averyveryverylongpathname/withmore", type: "general-purpose"),
+                       "https-example-com.md")
+        XCTAssertEqual(Format.docName(task: "Supercalifragilisticexpialidociousandthensome", type: "general-purpose"),
+                       "supercalifragilisticexpialidoc.md")
+        XCTAssertEqual(Format.newDocs(1), "1 new")
+    }
+
+    // What came back reads as the Markdown it mostly is, but never as a link.
+    // Every character stays, so what was written reads and copies whole: the marks go faint,
+    // they never go. A glob, a dunder name or a regex is not mistaken for emphasis.
+    func testMarkdownKeepsEveryCharacterAndFadesItsMarks() {
+        func plain(_ s: AttributedString) -> String { String(s.characters) }
+        func runs(_ s: AttributedString, _ text: String) -> [AttributedString.Runs.Run] {
+            s.runs.filter { String(s[$0.range].characters) == text }
+        }
+        func strong(_ s: AttributedString, _ text: String) -> Bool {
+            runs(s, text).contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }
+        }
+        func faint(_ s: AttributedString, _ text: String) -> Bool { runs(s, text).contains { $0.foregroundColor != nil } }
+        let samples = ["**Overall verdict:** ship it, with *one* fix.", "## Findings\n- one\n* two\n3. three",
+                       "See [the site](https://example.com) and <https://evil.example>.", "Run:\n```sh\nmake **all**\n```\nDone `now`.",
+                       "Search src/**/*.ts, read __init__ and a*b*c.", "a\n\nb"]
+        // Odd ones: a combining accent or a Thai vowel right after a mark, an emoji, Windows line
+        // ends, stacked or empty marks, double backticks, and a long line of openers that never close.
+        let odd = ["`a`\u{301}b", "**ตัวหนา**ที่ `ก`ี่ ข้อ", "`x`\u{2764}\u{FE0F} **ok** \u{1F469}\u{200D}\u{1F4BB}",
+                   "## Head\r\n- item\r\n```\r\ncode\r\n```", "***x***", "** and *", "``code``",
+                   String(repeating: " **a [b `c", count: 800)]
+        for sample in samples + odd {
+            XCTAssertEqual(Array(plain(Format.markdown(sample)).unicodeScalars), Array(sample.unicodeScalars), sample)
+        }
+        XCTAssertTrue(strong(Format.markdown("a\r\n## Next"), "Next"))
+
+        let verdict = Format.markdown(samples[0])
+        XCTAssertTrue(strong(verdict, "Overall verdict:"))
+        XCTAssertTrue(faint(verdict, "**"))
+        XCTAssertTrue(runs(verdict, "one").contains { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+        let heading = Format.markdown(samples[1])
+        XCTAssertTrue(strong(heading, "Findings"))
+        XCTAssertTrue(faint(heading, "## "))
+        XCTAssertTrue(faint(heading, "- "))
+        XCTAssertTrue(faint(heading, "* "))
+        let link = Format.markdown(samples[2])
+        XCTAssertFalse(link.runs.contains { $0.link != nil })
+        XCTAssertTrue(faint(link, "](https://example.com)"))
+        XCTAssertFalse(faint(link, "the site"))
+        let code = Format.markdown(samples[3])
+        XCTAssertTrue(faint(code, "```sh"))
+        XCTAssertTrue(runs(code, "make **all**").contains { $0.inlinePresentationIntent?.contains(.code) == true })
+        XCTAssertTrue(runs(code, "now").contains { $0.backgroundColor != nil })
+        let names = Format.markdown(samples[4])
+        XCTAssertFalse(names.runs.contains { $0.inlinePresentationIntent != nil || $0.foregroundColor != nil })
+    }
+
+    // The foot of the Library says since when its books are kept. The owner's Mac counts years
+    // the Buddhist way; the panel speaks English, so the year is the common era's.
+    func testLibraryFootSaysSinceWhen() {
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = TimeZone(identifier: "Asia/Bangkok")!
+        let since = ISO8601DateFormatter().date(from: "2026-09-29T03:00:00Z")!
+        XCTAssertEqual(Format.libraryFoot(since: since, calendar: HistoryReport.calendar(from: buddhist)),
+                       "Kept since Sep 29, 2026 · until the project folder is gone")
+    }
+
+    // A book's line says how many chapters it has and the day of the last, near days in words and
+    // this year's without the year. Chapters nobody has read yet say so instead, in its place.
+    func testBookMetaSaysCountAndDay() {
+        var calendar = HistoryReport.calendar(from: Calendar(identifier: .buddhist))
+        calendar.timeZone = TimeZone(identifier: "Asia/Bangkok")!
+        let now = ISO8601DateFormatter().date(from: "2026-10-30T05:00:00Z")!  // noon in Bangkok
+        func meta(_ chapters: Int, _ new: Int, _ last: String) -> String {
+            Format.bookMeta(chapters: chapters, newCount: new, last: ISO8601DateFormatter().date(from: last)!, now: now, calendar: calendar)
+        }
+        XCTAssertEqual(meta(2, 0, "2026-10-29T17:30:00Z"), "2 · today")  // just past midnight in Bangkok
+        XCTAssertEqual(meta(1, 0, "2026-10-29T16:30:00Z"), "1 · yesterday")
+        XCTAssertEqual(meta(3, 0, "2026-10-27T05:00:00Z"), "3 · Oct 27")
+        XCTAssertEqual(meta(4, 0, "2025-12-30T05:00:00Z"), "4 · Dec 30, 2025")
+        XCTAssertEqual(meta(5, 2, "2026-10-30T04:00:00Z"), "2 new")
+        XCTAssertEqual(Format.openPDF, "Open PDF")
+    }
+
+    // A shelf counts its books; the page names itself on the button that opens it, and says what
+    // will come when it has nothing yet.
+    func testShelfMetaSaysBooks() {
+        XCTAssertEqual(Format.shelfMeta(books: 1), "1 book")
+        XCTAssertEqual(Format.shelfMeta(books: 12), "12 books")
+        XCTAssertEqual(Format.libraryHelp(showing: false), "Library")
+        XCTAssertEqual(Format.libraryHelp(showing: true), "Back to agents")
+        XCTAssertEqual(Format.noBooks, "No books yet. When a sub-agent hands work back, it lands here.")
     }
 }

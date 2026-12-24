@@ -17,21 +17,33 @@ enum CrewCommand {
             let leads = try? Data(contentsOf: CrewSetup.folder(home).appendingPathComponent(CrewSetup.leadLooksName))
             let look = CrewSetup.look(for: input["session_id"] as? String ?? "", in: leads)
             let now = Date()
+            let spends = try? Data(contentsOf: CrewSetup.folder(home).appendingPathComponent(CrewSetup.spendName))
+            let spend = CrewSetup.spend(for: input["session_id"] as? String ?? "", in: spends, now: now)
             // Things in hand and the bar's pictures need the font they came in.
             let newFont = drawsThingsInHand(home, environment)
             let turn = newFont ? transcript(input).flatMap { CrewLine.openTurn(transcript: $0, now: now) } : nil
             print(CrewLine.status(input, columns: columns, plan: CrewLine.plan(fromClaudeJSON: claude), look: look,
                                   holding: turn.flatMap { Activity(tool: $0.openTools.last?.tool) }, atWork: turn != nil,
-                                  newFont: newFont, now: now))
+                                  newFont: newFont, solidBadge: environment["TERM_PROGRAM"] == "iTerm.app", spend: spend, now: now))
             return 0
         case "agents":
             let input = SafeJSON.object(FileHandle.standardInput.readDataToEndOfFile()) ?? [:]
             let now = Date()
-            let agents = transcript(input).flatMap { url in
-                drawsThingsInHand(home, environment) ? CrewLine.agentTranscripts(session: url) : nil
-            } ?? [:]
-            let holding = { (id: String) in agents[id].flatMap { CrewLine.activity(transcript: $0, now: now) } }
-            for row in CrewLine.rows(input, now: now, branch: CrewLine.branch(of:), holding: holding) { print(row) }
+            let agents = transcript(input).map(CrewLine.agentTranscripts(session:)) ?? [:]
+            // Each agent's open turn, read once: its last step, and what it holds where the font draws it.
+            var turns: [String: AgentInfo?] = [:]
+            let turn = { (id: String) -> AgentInfo? in
+                if let known = turns[id] { return known }
+                let info = agents[id].flatMap { CrewLine.openTurn(transcript: $0, now: now) }
+                turns[id] = info
+                return info
+            }
+            let newFont = drawsThingsInHand(home, environment)
+            let holding = { (id: String) in newFont ? turn(id).flatMap { Activity(tool: $0.openTools.last?.tool) } : nil }
+            for row in CrewLine.rows(input, now: now, branch: CrewLine.branch(of:), holding: holding, step: { turn($0).map(CrewLine.doing) },
+                                     newFont: newFont, worktree: AgentStore.isWorktree) {
+                print(row)
+            }
             return 0
         case "install":
             let executable = Format.stablePath(Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]))
@@ -45,7 +57,7 @@ enum CrewCommand {
         }
     }
 
-    private static var bundledFont: URL {
+    static var bundledFont: URL {
         (Bundle.main.resourceURL ?? Bundle.main.bundleURL).appendingPathComponent(CrewFont.fileName)
     }
 
@@ -53,12 +65,12 @@ enum CrewCommand {
         CrewSetup.drawsThingsInHand(home: home, environment: environment, bundled: bundledFont, terminalStart: terminalStart())
     }
 
-    /// When the terminal this runs in opened: the start of the last process up the parent chain
-    /// before launchd. nil when the chain can't be read.
+    /// When the terminal `pid` runs in opened (this process's, by default): the start of the last
+    /// process up the parent chain before launchd. nil when the chain can't be read.
     /// ponytail: under tmux this finds the tmux server, which can outlive a font update; things
     /// in hand then wait for the server to restart.
-    static func terminalStart() -> Date? {
-        var pid = getppid()
+    static func terminalStart(of start: pid_t = getppid()) -> Date? {
+        var pid = start
         for _ in 0..<64 {
             var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
             var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]

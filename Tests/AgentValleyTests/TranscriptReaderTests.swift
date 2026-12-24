@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import XCTest
 @testable import AgentValley
 
@@ -17,6 +18,71 @@ final class TranscriptReaderTests: XCTestCase {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.date(from: stamp)!
+    }
+
+    private func create(_ n: Int, _ subject: String = "s") -> [String] {
+        [#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c\#(n)","name":"TaskCreate","input":{"subject":"\#(subject)","description":"d"}}]}}"#,
+         #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c\#(n)","content":"ok"}]},"toolUseResult":{"task":{"id":"\#(n)","subject":"\#(subject)"}}}"#]
+    }
+
+    private func update(_ id: String, _ status: String) -> String {
+        #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u\#(id)\#(status)","name":"TaskUpdate","input":{"taskId":"\#(id)","status":"\#(status)"}}]}}"#
+    }
+
+    private func todos(_ json: String) -> String {
+        #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w","name":"TodoWrite","input":{"todos":\#(json)}}]}}"#
+    }
+
+    private func apply(_ lines: [String], to info: inout AgentInfo) {
+        for line in lines { TranscriptReader.apply(line: Data(line.utf8), to: &info) }
+    }
+
+    /// Done, then all.
+    private func count(_ info: AgentInfo) -> [Int] {
+        [info.tasks.filter(\.done).count, info.tasks.count]
+    }
+
+    func testTaskCreateAndUpdateCountProgress() {
+        var info = AgentInfo()
+        apply(create(1) + create(2) + create(3) + [update("1", "completed"), update("2", "in_progress")], to: &info)
+        XCTAssertEqual(count(info), [1, 3])
+        apply([update("3", "deleted")], to: &info)
+        XCTAssertEqual(count(info), [1, 2])
+    }
+
+    func testTheTaskListKeepsWhatEachTaskIsInOrder() {
+        var info = AgentInfo()
+        apply(create(1, "Map the call sites") + create(2, "Plan the fix") + [update("2", "in_progress")], to: &info)
+        XCTAssertEqual(info.tasks, [TaskItem(id: "1", subject: "Map the call sites", status: "pending"),
+                                    TaskItem(id: "2", subject: "Plan the fix", status: "in_progress")])
+        // A task renamed keeps its status and its place.
+        apply([#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"TaskUpdate","input":{"taskId":"1","subject":"Map every call site"}}]}}"#], to: &info)
+        XCTAssertEqual(info.tasks.first, TaskItem(id: "1", subject: "Map every call site", status: "pending"))
+        apply([todos(#"[{"content":"a","status":"completed"},{"content":"b","status":"in_progress"}]"#)], to: &info)
+        XCTAssertEqual(info.tasks.map(\.subject), ["a", "b"])
+        XCTAssertEqual(info.tasks.map(\.status), ["completed", "in_progress"])
+    }
+
+    func testTodoWriteReplacesTheList() {
+        var info = AgentInfo()
+        apply([todos(#"[{"content":"a","status":"completed"},{"content":"b","status":"in_progress"},{"content":"c","status":"pending"}]"#)], to: &info)
+        XCTAssertEqual(count(info), [1, 3])
+        apply([todos("[]")], to: &info)
+        XCTAssertTrue(info.tasks.isEmpty)
+    }
+
+    func testOddTaskInputStaysBounded() {
+        var info = AgentInfo()
+        apply([update("9", "completed")], to: &info)
+        XCTAssertEqual(count(info), [1, 1])
+        apply([update("8", "blocked")], to: &info)
+        XCTAssertEqual(count(info), [1, 2])
+        apply([todos(#""x""#)], to: &info)
+        XCTAssertEqual(count(info), [1, 2])
+        var many = AgentInfo()
+        for n in 1...300 { apply(create(n), to: &many) }
+        XCTAssertEqual(many.tasks.count, 200)
+        XCTAssertEqual(TranscriptReader.maxTasks, 200)
     }
 
     // A call that waits on the person says what it asks, not the name of the tool that asks it.
@@ -49,6 +115,52 @@ final class TranscriptReaderTests: XCTestCase {
         let info = read(prompt, toolUse, toolResult, answer, second)
         let now = date("2026-10-12T03:02:00.000Z")
         XCTAssertEqual(TranscriptReader.elapsed(of: info, lastActivity: date("2026-10-12T03:00:00.000Z"), now: now, session: .busy), 120)
+    }
+
+    func testNameTagsReadAsTheCrewsNames() {
+        func said(_ text: String) -> String {
+            #"{"type":"assistant","message":{"id":"m","stop_reason":"end_turn","content":[{"type":"text","text":"\#(text)"}]}}"#
+        }
+        // The name tags Claude writes are the terminal's: the panel shows the names.
+        let tagged = read(said("\(CrewFont.Tag.text(.general)) is back. Next, \(CrewFont.Tag.text(.explore))."))
+        XCTAssertEqual(tagged.thought, "Felix is back. Next, Faye.")
+        XCTAssertEqual(tagged.handedBack, "**Felix** is back. Next, **Faye**.")
+    }
+
+    // "> Thinking" told the person nothing. Between calls a row says where the agent is headed:
+    // the first line of what it last thought or wrote this turn, else the step it just finished.
+    func testBetweenCallsARowSaysWhereItIsHeaded() {
+        func thinking(_ text: String) -> String {
+            #"{"type":"assistant","message":{"id":"m","content":[{"type":"thinking","thinking":"\#(text)","signature":"s"}]}}"#
+        }
+        func text(_ text: String) -> String {
+            #"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"\#(text)"}]}}"#
+        }
+        XCTAssertEqual(read(prompt).betweenCalls, "Thinking")
+        XCTAssertEqual(read(prompt, toolUse, toolResult).betweenCalls, "Thinking · after Read login.ts")
+        // Most thoughts come with their words left out: those say nothing.
+        XCTAssertEqual(read(prompt, toolUse, toolResult, thinking("")).betweenCalls, "Thinking · after Read login.ts")
+        XCTAssertEqual(read(prompt, thinking(#"The door swings in.\n\n"#), toolUse, toolResult).betweenCalls, "The door swings in.")
+        // The newest wins, thought or words, by its first line, without markdown's marks.
+        XCTAssertEqual(read(prompt, thinking("Old."), text(#"\n**Next**, check `login.ts`.\nMore."#)).thought, "Next, check login.ts.")
+        XCTAssertEqual(read(prompt, text("Old."), thinking("กำลังเช็กราคา")).thought, "กำลังเช็กราคา")
+        // An answer that opens on a list or a heading reads from its words, not its marks.
+        XCTAssertEqual(read(prompt, text(#"- Data in: stdin JSON\n- Out: rows"#)).thought, "Data in: stdin JSON")
+        XCTAssertEqual(read(prompt, text("## Findings")).thought, "Findings")
+        XCTAssertEqual(read(prompt, text(#"---\nReal line."#)).thought, "Real line.")
+        XCTAssertEqual(read(prompt, text(String(repeating: "x", count: 200))).thought.count, TranscriptReader.stepDetailLimit)
+        // A new prompt starts the turn over: the last turn's thought is not where this one is headed.
+        XCTAssertEqual(read(prompt, text("Old."), answer, prompt).thought, "")
+
+        func row(_ status: AgentStatus, _ info: AgentInfo) -> AgentRow { AgentRow(id: "r", info: info, status: status, elapsed: 0) }
+        let headed = read(prompt, text("Checking the door."), toolUse)
+        // A call open: the row names it, as before.
+        XCTAssertEqual(row(.working, headed).step, "Read login.ts")
+        let between = read(prompt, text("Checking the door."), toolUse, toolResult)
+        XCTAssertEqual(row(.working, between).step, "Checking the door.")
+        XCTAssertEqual(row(.quiet, between).step, "Read login.ts")
+        // Before its first step a row has no step line, as before.
+        XCTAssertEqual(row(.working, read(prompt)).step, "")
     }
 
     func testReadsModelStepsAndLastStep() {
@@ -497,5 +609,116 @@ final class TranscriptReaderTests: XCTestCase {
         TranscriptReader.applyMeta(Data(#"{"agentType":"Explore","description":"Find auth files","toolUseId":"t"}"#.utf8), to: &info)
         XCTAssertEqual(info.type, "Explore")
         XCTAssertEqual(info.task, "Find auth files")
+    }
+
+    // What the lead asked is the sub-agent's first prompt, whole, line breaks and all.
+    func testAnAgentKeepsWhatItWasAskedAndWhatItHandedBack() {
+        let ask = #"{"type":"user","timestamp":"2026-10-12T02:00:00.000Z","message":{"role":"user","content":"Find every PaymentIntent.\nDon't change code."}}"#
+        let back = #"{"type":"assistant","timestamp":"2026-10-12T02:03:00.000Z","message":{"id":"m9","stop_reason":"end_turn","content":[{"type":"text","text":"14 call sites in 6 files.\n3 skip the retry wrapper."}]}}"#
+        let info = read(ask, toolUse, toolResult, back)
+        XCTAssertEqual(info.asked, "Find every PaymentIntent.\nDon't change code.")
+        XCTAssertEqual(info.handedBack, "14 call sites in 6 files.\n3 skip the retry wrapper.")
+        XCTAssertEqual(info.handedBackAt, date("2026-10-12T02:03:00.000Z"))
+        // A later prompt (the lead continuing it) does not replace what was first asked.
+        XCTAssertEqual(read(ask, back, prompt).asked, "Find every PaymentIntent.\nDon't change code.")
+    }
+
+    func testNothingIsHandedBackMidTurnOrOnAnInterrupt() {
+        XCTAssertNil(read(prompt, toolUse).handedBackAt)
+        let interrupted = #"{"type":"user","interruptedMessageId":"msg_1","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#
+        XCTAssertNil(read(prompt, toolUse, interrupted).handedBackAt)
+    }
+
+    func testAResultHandedInIsAHandBackWithoutWords() {
+        let handIn = #"{"type":"assistant","timestamp":"2026-10-13T08:00:00.000Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t9","name":"StructuredOutput","input":{}}]}}"#
+        let info = read(prompt, handIn)
+        XCTAssertEqual(info.handedBack, "")
+        XCTAssertEqual(info.handedBackAt, date("2026-10-13T08:00:00.000Z"))
+    }
+
+    // An API error ends the turn and hands nothing back: no box, a plain done line.
+    func testAnApiErrorIsNoHandBack() {
+        let flagged = #"{"type":"assistant","timestamp":"2026-10-12T02:00:10.000Z","isApiErrorMessage":true,"error":"server_error","message":{"id":"e1","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#
+        let synthetic = #"{"type":"assistant","timestamp":"2026-10-12T02:00:10.000Z","message":{"id":"e2","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#
+        let flagOnly = #"{"type":"assistant","timestamp":"2026-10-12T02:00:10.000Z","isApiErrorMessage":true,"message":{"id":"e3","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#
+        for error in [flagged, synthetic, flagOnly] {
+            let info = read(prompt, toolUse, toolResult, error)
+            XCTAssertTrue(info.turnEnded)
+            XCTAssertNil(info.handedBackAt)
+            XCTAssertEqual(info.handedBack, "")
+        }
+    }
+
+    // The lead continued it: what it handed back before is not what this turn ends with.
+    func testANewPromptTakesTheOldHandBackAway() {
+        let again = #"{"type":"user","timestamp":"2026-10-12T03:00:00.000Z","message":{"role":"user","content":"now fix it"}}"#
+        let stopped = #"{"type":"user","timestamp":"2026-10-12T03:01:00.000Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#
+        let error = #"{"type":"assistant","timestamp":"2026-10-12T03:01:00.000Z","isApiErrorMessage":true,"message":{"id":"e1","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#
+        for end in [stopped, error] {
+            let info = read(prompt, toolUse, toolResult, answer, again, toolUse, end)
+            XCTAssertNil(info.handedBackAt)
+            XCTAssertEqual(info.handedBack, "")
+            XCTAssertEqual(info.asked, "find auth files")
+        }
+        // Handed back again: the latest stands.
+        let fixed = #"{"type":"assistant","timestamp":"2026-10-12T03:05:00.000Z","message":{"id":"m5","stop_reason":"end_turn","content":[{"type":"text","text":"Fixed."}]}}"#
+        let info = read(prompt, answer, again, toolUse, toolResult, fixed)
+        XCTAssertEqual(info.handedBack, "Fixed.")
+        XCTAssertEqual(info.handedBackAt, date("2026-10-12T03:05:00.000Z"))
+    }
+
+    func testLongTextIsCutWithAMark() {
+        let cut = HandBack.kept(String(repeating: "a", count: 50_000), limit: HandBack.resultLimit)
+        XCTAssertEqual(cut.count, 8193)
+        XCTAssertTrue(cut.hasSuffix("…"))
+        XCTAssertEqual(HandBack.kept("  one\ntwo \n", limit: 10), "one\ntwo")
+    }
+
+    private func meta(_ kind: String, _ content: String, at time: String) -> String {
+        #"{"type":"user","isMeta":true,"origin":{"kind":"\#(kind)"},"timestamp":"\#(time)","message":{"role":"user","content":"\#(content)"}}"#
+    }
+    private func endTurn(_ text: String, at time: String) -> String {
+        #"{"type":"assistant","timestamp":"\#(time)","message":{"id":"m","stop_reason":"end_turn","content":[{"type":"text","text":"\#(text)"}]}}"#
+    }
+    private func promptLine(_ text: String) -> String {
+        #"{"type":"user","timestamp":"2026-10-12T02:00:00.000Z","message":{"role":"user","content":"\#(text)"}}"#
+    }
+
+    // The Library stores each hand-back as a chapter, so none may be cut or lost when the lead continues the agent.
+    func testEachHandBackIsRecordedWhole() {
+        let big = String(repeating: "x", count: 10_000)
+        let msg = "The coordinator sent a message while you were working:\\nNow check tests."
+        let info = read(promptLine("Find calls"), endTurn(big, at: "2026-10-12T02:03:00.000Z"),
+                        meta("coordinator", msg, at: "2026-10-12T02:04:00.000Z"), endTurn("done", at: "2026-10-12T02:05:00.000Z"))
+        XCTAssertEqual(info.records.count, 2)
+        XCTAssertEqual(info.records[0].asked, "Find calls")
+        XCTAssertEqual(info.records[0].text.count, 10_000)
+        XCTAssertEqual(info.records[1].asked, "The coordinator sent a message while you were working:\nNow check tests.")
+        XCTAssertEqual(info.records[1].at, date("2026-10-12T02:05:00.000Z"))
+    }
+
+    // A wake-up after background work is a second ask too.
+    func testATaskNotificationWakeUpBecomesTheAsk() {
+        let note = "[SYSTEM NOTIFICATION - NOT USER INPUT]\\nBuild finished."
+        let info = read(promptLine("Build it"), endTurn("a", at: "2026-10-12T02:03:00.000Z"),
+                        meta("task-notification", note, at: "2026-10-12T02:04:00.000Z"), endTurn("b", at: "2026-10-12T02:05:00.000Z"))
+        XCTAssertEqual(info.records.map(\.asked), ["Build it", "[SYSTEM NOTIFICATION - NOT USER INPUT]\nBuild finished."])
+    }
+
+    // A result handed in with no words has no chapter to store.
+    func testAResultHandedInWithNoTextIsNotRecorded() {
+        let call = #"{"type":"assistant","timestamp":"2026-10-13T08:00:00.000Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t9","name":"StructuredOutput","input":{"result":"ok"}}]}}"#
+        let info = read(promptLine("Go"), call)
+        XCTAssertTrue(info.records.isEmpty)
+        XCTAssertNotNil(info.handedBackAt)
+    }
+
+    // The panel cuts the task to one short line; the Library keeps the description whole.
+    func testFullTaskKeepsTheWholeDescription() {
+        var info = AgentInfo()
+        let long = String(repeating: "a", count: 300)
+        TranscriptReader.applyMeta(Data(#"{"agentType":"Explore","description":"\#(long)"}"#.utf8), to: &info)
+        XCTAssertEqual(info.fullTask.count, 300)
+        XCTAssertLessThanOrEqual(info.task.count, 120)
     }
 }

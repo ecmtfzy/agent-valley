@@ -19,10 +19,10 @@ final class StopDeskTests: XCTestCase {
         desk.onBackAtDesk = { [unowned self] in back.append($0) }
     }
 
-    private func stop(_ session: String = "s1") -> StopWait { StopWait(session: session, lastMessage: "done") }
+    private func stop(_ session: String = "codex-s1") -> StopWait { StopWait(session: session, lastMessage: "done") }
 
     @discardableResult
-    private func arrive(_ session: String = "s1") -> UUID {
+    private func arrive(_ session: String = "codex-s1") -> UUID {
         desk.arrived(stop(session)) { [unowned self] in replies.append($0); return accept }
     }
 
@@ -45,14 +45,14 @@ final class StopDeskTests: XCTestCase {
         desk.holds = { _ in false }
         arrive()
         XCTAssertEqual(replies, [nil])
-        XCTAssertEqual(desk.deliver(id: UUID(), session: "s1", text: "x"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: UUID(), session: "codex-s1", text: "x"), .waitingForTurnEnd)
     }
 
     func testAMessageGoesStraightToAWaitingHook() {
         desk.awayOn = true
         arrive()
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .sent)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .sent)
         XCTAssertEqual(replies, [block("go")])
         XCTAssertEqual(sent, [[id]])
     }
@@ -60,7 +60,7 @@ final class StopDeskTests: XCTestCase {
     func testAMessageWaitsForTheNextStop() {
         desk.awayOn = true
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .waitingForTurnEnd)
         XCTAssertTrue(sent.isEmpty)
         arrive()
         XCTAssertEqual(replies, [block("go")])
@@ -70,8 +70,8 @@ final class StopDeskTests: XCTestCase {
     func testTwoWaitingMessagesGoAsOne() {
         desk.awayOn = true
         let a = UUID(), b = UUID()
-        _ = desk.deliver(id: a, session: "s1", text: "a")
-        _ = desk.deliver(id: b, session: "s1", text: "b")
+        _ = desk.deliver(id: a, session: "codex-s1", text: "a")
+        _ = desk.deliver(id: b, session: "codex-s1", text: "b")
         arrive()
         XCTAssertEqual(replies, [block("a\n\nb")])
         XCTAssertEqual(sent, [[a, b]])
@@ -82,17 +82,17 @@ final class StopDeskTests: XCTestCase {
         accept = false
         arrive()
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .waitingForTurnEnd)
         XCTAssertTrue(sent.isEmpty)
         XCTAssertEqual(replies, [block("go")])
-        XCTAssertEqual(desk.deliver(id: UUID(), session: "s1", text: "again"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: UUID(), session: "codex-s1", text: "again"), .waitingForTurnEnd)
         XCTAssertEqual(replies.count, 1, "the gone hook is forgotten, not tried twice")
     }
 
     func testAGoneHookOnArrivalKeepsTheQueue() {
         desk.awayOn = true
         let id = UUID()
-        _ = desk.deliver(id: id, session: "s1", text: "go")
+        _ = desk.deliver(id: id, session: "codex-s1", text: "go")
         accept = false
         arrive()
         XCTAssertTrue(sent.isEmpty)
@@ -104,13 +104,13 @@ final class StopDeskTests: XCTestCase {
 
     func testBackAtTheDeskLetsEveryHookGoAndKeepsWhatWasNotSent() {
         desk.awayOn = true
-        arrive("s1")
+        arrive("codex-s1")
         let a = UUID(), b = UUID()
-        _ = desk.deliver(id: a, session: "s2", text: "a")
-        _ = desk.deliver(id: b, session: "s2", text: "b")
+        _ = desk.deliver(id: a, session: "codex-s2", text: "a")
+        _ = desk.deliver(id: b, session: "codex-s2", text: "b")
         desk.release()
         XCTAssertEqual(replies, [nil])
-        XCTAssertEqual(desk.leftOver, [LeftOver(id: a, session: "s2", text: "a"), LeftOver(id: b, session: "s2", text: "b")])
+        XCTAssertEqual(desk.leftOver, [LeftOver(id: a, session: "codex-s2", text: "a"), LeftOver(id: b, session: "codex-s2", text: "b")])
         XCTAssertEqual(back, [[a, b]])
     }
 
@@ -124,7 +124,7 @@ final class StopDeskTests: XCTestCase {
         arrive()
         desk.release()
         XCTAssertEqual(replies, [nil])
-        XCTAssertEqual(desk.deliver(id: UUID(), session: "s1", text: "late"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: UUID(), session: "codex-s1", text: "late"), .waitingForTurnEnd)
         XCTAssertEqual(replies, [nil])
     }
 
@@ -132,7 +132,7 @@ final class StopDeskTests: XCTestCase {
         desk.awayOn = true
         arrive()
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .sent)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .sent)
         desk.release()
         XCTAssertTrue(desk.leftOver.isEmpty)
         XCTAssertTrue(back.isEmpty)
@@ -152,7 +152,7 @@ final class StopDeskTests: XCTestCase {
         arrive()
         desk.hookGone(first)
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .sent)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .sent)
         XCTAssertEqual(replies, [nil, block("go")])
     }
 
@@ -160,14 +160,14 @@ final class StopDeskTests: XCTestCase {
         desk.awayOn = true
         let h = arrive()
         desk.hookGone(h)
-        XCTAssertEqual(desk.deliver(id: UUID(), session: "s1", text: "go"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: UUID(), session: "codex-s1", text: "go"), .waitingForTurnEnd)
         XCTAssertTrue(replies.isEmpty)
     }
 
     func testDismissRemovesALeftOver() {
         let a = UUID(), b = UUID()
-        _ = desk.deliver(id: a, session: "s1", text: "a")
-        _ = desk.deliver(id: b, session: "s1", text: "b")
+        _ = desk.deliver(id: a, session: "codex-s1", text: "a")
+        _ = desk.deliver(id: b, session: "codex-s1", text: "b")
         desk.release()
         desk.dismiss(a)
         XCTAssertEqual(desk.leftOver.map(\.id), [b])
@@ -182,8 +182,8 @@ final class StopDeskTests: XCTestCase {
 
     func testTheSameIdTwiceIsQueuedOnce() {
         let id = UUID()
-        _ = desk.deliver(id: id, session: "s1", text: "a")
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "a"), .waitingForTurnEnd)
+        _ = desk.deliver(id: id, session: "codex-s1", text: "a")
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "a"), .waitingForTurnEnd)
         desk.release()
         XCTAssertEqual(desk.leftOver.map(\.id), [id])
         XCTAssertEqual(back, [[id]])
@@ -193,7 +193,7 @@ final class StopDeskTests: XCTestCase {
         desk.awayOn = true
         desk.arrived(stop()) { [unowned self] _ in desk.release(); return false }
         let id = UUID()
-        XCTAssertEqual(desk.deliver(id: id, session: "s1", text: "go"), .waitingForTurnEnd)
+        XCTAssertEqual(desk.deliver(id: id, session: "codex-s1", text: "go"), .waitingForTurnEnd)
         XCTAssertEqual(back, [[id]])
         XCTAssertEqual(desk.leftOver.map(\.id), [id])
         XCTAssertTrue(sent.isEmpty)

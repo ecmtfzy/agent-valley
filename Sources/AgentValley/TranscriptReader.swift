@@ -1,8 +1,13 @@
+import AgentValleyCrew
 import Foundation
 
-enum AgentStatus: Equatable {
-    /// `needsYou`: a question, a plan or a permission prompt is on screen waiting for the person.
-    case working, quiet, needsYou, done
+/// One task of a session's task list, as Claude Code draws it under its spinner.
+struct TaskItem: Equatable {
+    let id: String
+    /// The model's own words: untrusted, and drawn verbatim.
+    var subject: String
+    var status: String
+    var done: Bool { status == "completed" }
 }
 
 /// A tool call the transcript has no result for yet.
@@ -46,6 +51,14 @@ struct AgentInfo: Equatable {
     var codexCompletedTurns: [CodexTurnCompletion] = []
     var steps = 0
     var lastStep = ""
+    /// The first line of what it last thought or wrote in the turn under way: a thought Claude Code
+    /// kept, or words of its own. Where it is headed while no call is open. Empty as a turn begins.
+    var thought = ""
+    /// What a row says while no call is open: where it is headed, else the step it just finished.
+    var betweenCalls: String {
+        if !thought.isEmpty { return thought }
+        return lastStep.isEmpty ? "Thinking" : "Thinking · after " + lastStep
+    }
     /// The same step by what it runs, where that is not what it is called: a Bash call's
     /// command, in place of the model's description of it. For a row that waits on the person.
     var lastStepAsRun = ""
@@ -54,6 +67,20 @@ struct AgentInfo: Equatable {
     /// Its last message handed in its result with StructuredOutput: how a workflow's sub-agent
     /// ends. It writes no closing answer after that, and nothing else either.
     var returned = false
+    /// The agent's first prompt: what its lead asked of it. Line breaks kept.
+    var asked = ""
+    /// The text of the latest line that ended a turn: what it handed back. Line breaks kept.
+    var handedBack = ""
+    /// One hand-back kept whole, with what it answered.
+    struct HandBackRecord: Equatable { let asked: String; let text: String; let at: Date }
+    /// Every hand-back with words, uncut. The reader only appends; the caller drains it.
+    var records: [HandBackRecord] = []
+    /// The description from the meta file, uncut, line breaks kept. `task` is its one-line cut.
+    var fullTask = ""
+    /// What the next hand-back answers: the first prompt, then each message the lead or a wake-up sends.
+    fileprivate var pendingAsk = ""
+    /// When it last handed back, by a closing answer or by a result handed in.
+    var handedBackAt: Date?
     /// The agent's work is over, by a closing answer or by a result handed in. The model writes
     /// the names of its calls: a result handed in while another call still waits, for a
     /// permission or for an answer, is not the end.
@@ -69,6 +96,22 @@ struct AgentInfo: Equatable {
     var jobs: [BackgroundJob] = []
     /// Task ids seen ending in this file, newest last: a start written again must not bring one back.
     var endedJobs: [String] = []
+    /// The session's sub-agents that Claude Code told this file wait on work of their own, by agent
+    /// id, with when it said so. Claude Code wakes such an agent when that work ends.
+    var waitingAgents: [String: Date] = [:]
+    /// The session's task list in the order the tasks were made, as TaskCreate, TaskUpdate and
+    /// TodoWrite wrote it.
+    var tasks: [TaskItem] = []
+
+    /// Changes what is given of a task, or adds it at the end while the list has room.
+    mutating func setTask(_ id: String, status: String? = nil, subject: String? = nil) {
+        if let i = tasks.firstIndex(where: { $0.id == id }) {
+            if let status { tasks[i].status = status }
+            if let subject { tasks[i].subject = subject }
+        } else if tasks.count < TranscriptReader.maxTasks {
+            tasks.append(TaskItem(id: id, subject: subject ?? "", status: status ?? "pending"))
+        }
+    }
 }
 
 /// Turns Claude Code transcript lines into `AgentInfo`. Never touches the disk or the clock.
@@ -82,6 +125,8 @@ enum TranscriptReader {
     /// A file keeps at most this many open tool calls; a call can lose its result to an interrupt.
     static let openToolLimit = 16
     static let closedToolLimit = 8
+    /// A session's task list holds at most this many ids.
+    static let maxTasks = 200
 
     /// Over a hundred times quicker than `ISO8601DateFormatter`, which took more of a first read
     /// than parsing the JSON did.
@@ -141,14 +186,17 @@ enum TranscriptReader {
         if type == "ai-title", let title = object["aiTitle"] as? String, !title.isEmpty {
             info.title = clipped(title)
         }
+        let at = (object["timestamp"] as? String).flatMap(Self.date(from:))
         if type == "queue-operation", object["operation"] as? String == "enqueue", let text = object["content"] as? String {
             for id in BackgroundJobs.ended(in: text) { info.endJob(id) }
+            info.readWaits(in: text, at: at)
         }
         // A notice can be queued as an attachment alone. That kind only: a snapshot of the system
         // prompt is an attachment too, and holds the words of a notice.
         if type == "attachment", let attachment = object["attachment"] as? [String: Any],
            attachment["type"] as? String == "queued_command", let text = attachment["prompt"] as? String {
             for id in BackgroundJobs.ended(in: text) { info.endJob(id) }
+            info.readWaits(in: text, at: at)
         }
         guard type == "user" || type == "assistant" else { return }
         let date = (object["timestamp"] as? String).flatMap(Self.date(from:))
@@ -164,7 +212,14 @@ enum TranscriptReader {
         if let branch = object["gitBranch"] as? String, !branch.isEmpty { info.branch = branch == "HEAD" ? "" : clipped(branch) }
         if let entrypoint = object["entrypoint"] as? String, !entrypoint.isEmpty { info.entrypoint = entrypoint }
         guard type == "assistant", let message = object["message"] as? [String: Any] else {
-            if type == "user" { info.readJobs(in: object, at: date) }
+            if type == "user" {
+                info.readJobs(in: object, at: date)
+                // TaskCreate's id is known only from the result that follows it.
+                if let task = (object["toolUseResult"] as? [String: Any])?["task"] as? [String: Any], let id = task["id"] as? String,
+                   !info.tasks.contains(where: { $0.id == id }) {
+                    info.setTask(id, status: "pending", subject: clipped(task["subject"] as? String ?? ""))
+                }
+            }
             // A user line normally means work is about to start. The notice Claude Code writes when
             // the user presses Esc means it just stopped.
             info.turnEnded = type == "user" && isInterruptNotice(object["message"] as? [String: Any])
@@ -173,9 +228,19 @@ enum TranscriptReader {
             // The person's own prompt begins a turn. A tool's result, a note Claude Code adds
             // and the interrupt notice do not.
             if type == "user", !info.turnEnded, isPrompt(object) {
-                // Work starts again, whatever was handed in before.
+                // Work starts again, whatever was handed in before: an old hand-back is not this turn's.
                 info.returned = false
+                info.handedBack = ""
+                info.handedBackAt = nil
+                info.thought = ""
                 if let date { info.turnStartedAt = date }
+                if info.pendingAsk.isEmpty { info.pendingAsk = text(of: object["message"] as? [String: Any]) }
+                if info.asked.isEmpty { info.asked = HandBack.kept(text(of: object["message"] as? [String: Any]), limit: HandBack.askedLimit) }
+            }
+            // The lead's message or a wake-up continues the agent: the next hand-back answers it.
+            if type == "user", object["isMeta"] as? Bool == true,
+               ["coordinator", "task-notification"].contains((object["origin"] as? [String: Any])?["kind"] as? String ?? "") {
+                info.pendingAsk = text(of: object["message"] as? [String: Any])
             }
             if info.turnEnded {
                 info.openTools = []
@@ -199,6 +264,7 @@ enum TranscriptReader {
         var hasTool = false
         var asking = false
         var returned = false
+        var words: [String] = []
         for block in message["content"] as? [[String: Any]] ?? [] {
             switch block["type"] as? String {
             case "tool_use":
@@ -210,11 +276,30 @@ enum TranscriptReader {
                     info.openTools.append(OpenTool(id: id, tool: tool, input: block["input"] as? NSDictionary ?? [:]))
                     info.openTools.removeFirst(max(0, info.openTools.count - openToolLimit))
                 }
+                let input = block["input"] as? [String: Any] ?? [:]
+                if tool == "TaskUpdate", let id = input["taskId"] as? String {
+                    let status = input["status"] as? String
+                    if status == "deleted" {
+                        info.tasks.removeAll { $0.id == id }
+                    } else if status != nil || input["subject"] is String {
+                        info.setTask(id, status: status, subject: (input["subject"] as? String).map { clipped($0) })
+                    }
+                } else if tool == "TodoWrite", let todos = input["todos"] as? [[String: Any]] {
+                    info.tasks = todos.prefix(maxTasks).enumerated().map { n, todo in
+                        TaskItem(id: "todo-\(n)", subject: clipped(todo["content"] as? String ?? ""), status: todo["status"] as? String ?? "pending")
+                    }
+                }
                 info.steps += 1
                 info.lastStep = stepLabel(tool: tool, input: block["input"] as? [String: Any] ?? [:])
                 info.lastStepAsRun = stepLabel(tool: tool, input: block["input"] as? [String: Any] ?? [:], asRun: true)
             case "text":
                 hasText = true
+                let text = (block["text"] as? String).map(CrewFont.untagged)
+                if let text { words.append(text) }
+                if let line = firstLine(text) { info.thought = line }
+            case "thinking":
+                // Claude Code keeps the words of only some thoughts; the rest come empty.
+                if let line = firstLine((block["thinking"] as? String).map(CrewFont.untagged)) { info.thought = line }
             default:
                 break
             }
@@ -225,6 +310,22 @@ enum TranscriptReader {
         info.turnEnded = hasText && !hasTool && stop != nil && stop != "tool_use"
         info.returned = returned
         info.asking = asking
+        // An API error ends the turn too, and hands nothing back.
+        guard message["model"] as? String != "<synthetic>", object["isApiErrorMessage"] as? Bool != true else { return }
+        if info.turnEnded {
+            info.handedBack = HandBack.kept(words.joined(separator: "\n"), limit: HandBack.resultLimit)
+            info.handedBackAt = date
+            if let date { info.records.append(.init(asked: info.pendingAsk, text: words.joined(separator: "\n"), at: date)) }
+        } else if returned {
+            info.handedBackAt = date
+        }
+    }
+
+    /// A message's text: its content when that is a string, else its text blocks joined by line breaks.
+    private static func text(of message: [String: Any]?) -> String {
+        let content = message?["content"]
+        if let string = content as? String { return string }
+        return (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
     }
 
     private static func isPrompt(_ line: [String: Any]) -> Bool {
@@ -246,7 +347,7 @@ enum TranscriptReader {
     static func applyMeta(_ data: Data, to info: inout AgentInfo) -> Bool {
         guard let object = SafeJSON.object(data) else { return false }
         if let type = object["agentType"] as? String, !type.isEmpty { info.type = clipped(type) }
-        if let task = object["description"] as? String { info.task = clipped(task) }
+        if let task = object["description"] as? String { info.task = clipped(task); info.fullTask = task }
         return true
     }
 
@@ -263,6 +364,16 @@ enum TranscriptReader {
     /// to before it can be allowed, except that this is cut out and the rest is shown: a row
     /// says what a session is doing and allows nothing. Letters of right-to-left scripts stay,
     /// as a title in Arabic or Hebrew is one; only the marks that steer direction go.
+    /// A text's first line that has words, as a row shows it: without markdown's bold and code
+    /// marks or the heading, list or quote mark it begins with, cut to a step's length. nil when there is none.
+    static func firstLine(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        return text.split(whereSeparator: \.isNewline).lazy
+            .map { $0.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "") }
+            .map { clipped(String($0.drop { "#-*> \t".contains($0) })).trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+    }
+
     static func clipped(_ text: String, limit: Int = stepDetailLimit) -> String {
         var scalars = String.UnicodeScalarView()
         var kept = 0
@@ -349,12 +460,15 @@ enum TranscriptReader {
     /// a command runs and while a permission prompt is open.
     // ponytail: without a record, "done" waits for the file to go quiet after a finished answer, because
     // the transcript cannot say whether another turn follows, and two silent minutes read as quiet.
-    static func status(of info: AgentInfo, lastActivity: Date, now: Date, session: SessionActivity? = nil) -> AgentStatus {
+    /// `waits`: a sub-agent Claude Code says ended its turn to wait on work of its own. Until it
+    /// answers again it is never done: at work while it waits, and by the usual rules once woken.
+    static func status(of info: AgentInfo, lastActivity: Date, now: Date, session: SessionActivity? = nil, waits: Bool = false) -> AgentStatus {
         // Ahead of the done check: a prompt for a background sub-agent can open after the main turn ended.
         if session == .waiting { return .needsYou }
+        if waits && info.finished { return .working }
         let idle = now.timeIntervalSince(lastActivity)
         // The record can trail a new prompt by a moment, so an idle one waits like a finished answer does.
-        if (info.finished || session == .idle) && idle >= doneAfter { return .done }
+        if !waits && (info.finished || session == .idle) && idle >= doneAfter { return .done }
         // No waiting period: the question is on screen from the moment the call is written. Ahead of
         // the busy check: an unanswered call is in the transcript in so many words, and what the
         // record says while a question is open is known from one version of Claude Code only.
@@ -364,9 +478,9 @@ enum TranscriptReader {
         return .working
     }
 
-    static func elapsed(of info: AgentInfo, lastActivity: Date, now: Date, session: SessionActivity? = nil) -> TimeInterval {
+    static func elapsed(of info: AgentInfo, lastActivity: Date, now: Date, session: SessionActivity? = nil, waits: Bool = false) -> TimeInterval {
         guard let start = info.turnStartedAt ?? info.startedAt else { return 0 }
-        let end = status(of: info, lastActivity: lastActivity, now: now, session: session) == .done ? lastActivity : now
+        let end = status(of: info, lastActivity: lastActivity, now: now, session: session, waits: waits) == .done ? lastActivity : now
         return max(0, end.timeIntervalSince(start))
     }
 }

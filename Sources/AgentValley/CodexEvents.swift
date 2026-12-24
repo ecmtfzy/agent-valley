@@ -1,3 +1,6 @@
+#if canImport(AgentValleyCrew)
+import AgentValleyCrew
+#endif
 import Darwin
 import Foundation
 

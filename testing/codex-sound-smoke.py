@@ -33,7 +33,8 @@ extension SessionCard {
 '''
     sound = (ROOT / "Sources/AgentValley/Sound.swift").read_text()
     assert sound.count("enum BarkKind:") == 1, "Expected the pure Sound enum before SoundPlayer"
-    sound = sound.split("enum BarkKind:", 1)[0].replace("import AppKit", "import Foundation")
+    # The isolated decisions need no UI, crew rendering or audio frameworks.
+    sound = "import Foundation\n" + sound[sound.index("enum Sound {"):sound.index("enum BarkKind:")]
     tests = (ROOT / "Tests/AgentValleyTests/SoundCodexTests.swift").read_text()
     assert tests.count("final class SoundCodexPlayerTests:") == 1, "Expected separate player integration tests"
     tests = tests.split("final class SoundCodexPlayerTests:", 1)[0]

@@ -38,6 +38,7 @@ enum CodexPlanLimitsReader {
         var limits = PlanLimits()
         limits.provider = .codex
         limits.ordinaryUsageAllowed = ordinary
+        limits.plan = text(bucket["planType"])
         for key in ["primary", "secondary"] {
             guard let window = bucket[key] as? [String: Any],
                   let used = number(window["usedPercent"], range: 0...100_000),
@@ -88,6 +89,7 @@ enum CodexPlanLimitsReader {
 /// without its control socket it uses an owned, temporary stdio account reader.
 /// Nothing runs until PlanLimitsClient enables and fetches this source.
 final class CodexLimitsSource: PlanLimitsSource {
+    var provider: PlanLimitsProvider { .codex }
     static let timeout: TimeInterval = 10
     static let maximumOutputBytes = 32_768
 

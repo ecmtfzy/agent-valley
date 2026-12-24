@@ -9,10 +9,11 @@ struct LeftOver: Identifiable, Equatable {
     let text: String
 }
 
-/// Holds Stop hooks while the owner is Away and hands them the phone's words.
+/// Optional Codex-only queue, retained for existing --messages hook configurations.
+/// Disabled by default; no phone integration or UI activates it.
 /// Main thread only. A hook leaves the table before its reply runs, so it is answered once.
 final class StopDesk: ObservableObject {
-    var awayOn = false
+    var awayOn = false { didSet { if !awayOn && oldValue { release() } } }
     var holds: (String) -> Bool = { _ in false }
     var onSent: ([UUID]) -> Void = { _ in }
     var onBackAtDesk: ([UUID]) -> Void = { _ in }
@@ -31,7 +32,7 @@ final class StopDesk: ObservableObject {
     func arrived(_ stop: StopWait, reply: @escaping (Data?) -> Bool) -> UUID {
         let hook = UUID()
         if let old = held.removeValue(forKey: stop.session) { _ = old.reply(nil) }
-        guard awayOn, holds(stop.session) else {
+        guard StopWait.isCodexSession(stop.session), awayOn, holds(stop.session) else {
             _ = reply(nil)
             return hook
         }
@@ -45,7 +46,8 @@ final class StopDesk: ObservableObject {
     }
 
     func deliver(id: UUID, session: String, text: String) -> DeskDelivery {
-        guard !pending.contains(where: { $0.id == id }) else { return .waitingForTurnEnd }
+        guard StopWait.isCodexSession(session), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.count <= 8000, !pending.contains(where: { $0.id == id }) else { return .waitingForTurnEnd }
         pending.append(LeftOver(id: id, session: session, text: text))
         return flush(session) ? .sent : .waitingForTurnEnd
     }

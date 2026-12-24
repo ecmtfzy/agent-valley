@@ -4,7 +4,11 @@ import Foundation
 /// Which hook a request is from.
 enum HookPath: Equatable {
     case permissionRequest
-    case stopWait
+    /// Compatibility transport for explicitly enabled Codex message delivery only.
+    case codexStopWait
+    /// SessionStart or SubagentStart asking who it is. `pid`: the Claude Code it runs under;
+    /// `terminal`: the terminal's TERM_PROGRAM; `login`: how that Claude Code signs in.
+    case crewIntro(pid: Int32?, terminal: String?, login: LoginKind? = nil)
 }
 
 /// What the bytes received from the hook script amount to so far.
@@ -19,36 +23,48 @@ enum AnswerProtocol {
     static let maxHeaderBytes = 16 * 1024
     static let maxBodyBytes = 1024 * 1024
 
-    /// Reads the request a hook script sends: `POST /permission-request` or `POST /stop-wait` with a JSON body.
-    /// Anything else is invalid; nothing here is guessed at or repaired.
+    /// Reads the request a hook script sends: `POST /permission-request` or `POST /crew-intro` with
+    /// a JSON body, the second with `X-Claude-Pid`, `X-Term-Program` and `X-Claude-Login` headers if
+    /// it has them.
+    /// `/stop-wait` accepts only the Codex bridge's exact namespaced body. An older Claude
+    /// plugin's Stop hook is dropped unanswered, so its script prints nothing and the turn ends.
     static func parse(_ data: Data) -> HTTPRequest {
         guard let end = data.range(of: Data("\r\n\r\n".utf8)) else {
             return data.count > maxHeaderBytes ? .invalid : .needMore
         }
         guard end.lowerBound - data.startIndex <= maxHeaderBytes else { return .invalid }
         let lines = String(decoding: data[data.startIndex..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
-        let path: HookPath
+        var path: HookPath
         if lines[0].hasPrefix("POST /permission-request HTTP/1.") {
             path = .permissionRequest
+        } else if lines[0].hasPrefix("POST /crew-intro HTTP/1.") {
+            path = .crewIntro(pid: nil, terminal: nil)
         } else if lines[0].hasPrefix("POST /stop-wait HTTP/1.") {
-            path = .stopWait
+            path = .codexStopWait
         } else {
             return .invalid
         }
         var length: Int?
+        var pid: Int32?, terminal: String?, login: LoginKind?
         for line in lines.dropFirst() {
             let parts = line.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2, parts[0].lowercased() == "content-length" else { continue }
-            length = Int(parts[1].trimmingCharacters(in: .whitespaces))
+            guard parts.count == 2 else { continue }
+            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            switch parts[0].lowercased() {
+            case "content-length": length = Int(value)
+            case "x-claude-pid": pid = Int32(value)
+            case "x-term-program": terminal = value.isEmpty ? nil : value
+            case "x-claude-login": login = LoginKind(rawValue: value)
+            default: break
+            }
         }
+        if case .crewIntro = path { path = .crewIntro(pid: pid, terminal: terminal, login: login) }
         guard let length, (0...maxBodyBytes).contains(length) else { return .invalid }
         let body = data[end.upperBound...]
-        return body.count < length ? .needMore : .complete(path: path, body: Data(body.prefix(length)))
-    }
-
-    /// What a Stop hook answers to make Claude carry on with `reason` as its next instruction.
-    static func block(reason: String) -> Data {
-        (try? JSONSerialization.data(withJSONObject: ["decision": "block", "reason": reason], options: [.sortedKeys])) ?? Data()
+        guard body.count >= length else { return .needMore }
+        let complete = Data(body.prefix(length))
+        if path == .codexStopWait, StopWait(hookInput: complete) == nil { return .invalid }
+        return .complete(path: path, body: complete)
     }
 
     /// The session's id: the name of its transcript file, taken from the text of the hook's path.
@@ -64,6 +80,11 @@ enum AnswerProtocol {
         return Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
     }
 
+    /// Queued user words, delivered through Codex's existing Stop-hook contract.
+    static func block(reason: String) -> Data {
+        (try? JSONSerialization.data(withJSONObject: ["decision": "block", "reason": reason], options: [.sortedKeys])) ?? Data()
+    }
+
     /// Identifies one tool call by its name and input, whatever order the keys were written in.
     /// The hook and the transcript both carry the input, and this is how the two are matched.
     static func digest(tool: String, input: Any) -> String {
@@ -71,6 +92,32 @@ enum AnswerProtocol {
         guard JSONSerialization.isValidJSONObject(value),
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return "" }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Only the bridge's synthetic Codex transcript name is accepted. No transcript is opened.
+struct StopWait: Equatable {
+    let session: String
+    let lastMessage: String
+
+    init(session: String, lastMessage: String = "") {
+        self.session = session
+        self.lastMessage = lastMessage
+    }
+
+    static func isCodexSession(_ session: String) -> Bool {
+        guard session.hasPrefix("codex-") else { return false }
+        let id = session.dropFirst(6)
+        return (1...128).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 58, 95].contains($0)
+        }
+    }
+
+    init?(hookInput: Data) {
+        guard let object = SafeJSON.object(hookInput), object["hook_event_name"] as? String == "Stop",
+              let session = object["session_id"] as? String, Self.isCodexSession(session),
+              object["transcript_path"] as? String == session + ".jsonl" else { return nil }
+        self.init(session: session)
     }
 }
 
@@ -83,23 +130,35 @@ enum Answer: Equatable {
     case skip
 }
 
-/// A Stop hook: Claude finished its turn and is waiting to hear whether to carry on.
-/// Everything in it is untrusted text.
-struct StopWait: Equatable {
+/// A SessionStart or SubagentStart hook asking who it is. For SubagentStart, `session` is the
+/// parent's: Claude Code sends the session that started the sub-agent.
+struct CrewIntroRequest: Equatable {
+    let event: String
     let session: String
-    let lastMessage: String
+    let cwd: String
+    /// SubagentStart's `agent_type`; empty for SessionStart.
+    let agentType: String
+    let pid: Int32?
+    /// The terminal's TERM_PROGRAM, as the hook found it.
+    let terminal: String?
+    /// How the session's Claude Code signs in, as the hook read its settings; nil if it could not tell.
+    let login: LoginKind?
 
-    init(session: String, lastMessage: String) {
+    init(event: String, session: String, cwd: String, agentType: String, pid: Int32?, terminal: String? = nil, login: LoginKind? = nil) {
+        self.event = event
         self.session = session
-        self.lastMessage = lastMessage
+        self.cwd = cwd
+        self.agentType = agentType
+        self.pid = pid
+        self.terminal = terminal
+        self.login = login
     }
 
-    init?(hookInput: Data) {
-        guard let object = SafeJSON.object(hookInput),
-              let transcript = object["transcript_path"] as? String,
-              let session = AnswerProtocol.session(transcriptPath: transcript) else { return nil }
-        // Not every Claude Code sends the last message; the turn ended all the same.
-        self.init(session: session, lastMessage: object["last_assistant_message"] as? String ?? "")
+    init?(hookInput: Data, pid: Int32?, terminal: String? = nil, login: LoginKind? = nil) {
+        guard let object = SafeJSON.object(hookInput), let event = object["hook_event_name"] as? String,
+              let session = (object["session_id"] as? String).flatMap({ $0.isEmpty ? nil : $0 })
+                ?? (object["transcript_path"] as? String).flatMap(AnswerProtocol.session(transcriptPath:)) else { return nil }
+        self.init(event: event, session: session, cwd: object["cwd"] as? String ?? "", agentType: object["agent_type"] as? String ?? "", pid: pid, terminal: terminal, login: login)
     }
 }
 
@@ -193,7 +252,6 @@ struct Ask: Equatable {
     }
 
     static let maxCharacters = 600
-
     static let maxLines = 8
     /// The columns that fit on one line under a row in the panel.
     static let wrapAt = 60
@@ -215,6 +273,9 @@ struct Ask: Equatable {
     let digest: String
     /// `tool_input` as received, needed again to answer a question.
     let input: Data
+    /// The sub-agent asking, or nil for the session itself. Claude Code (2.1.310) shows a
+    /// sub-agent's prompt in the terminal only once every hook is done with it.
+    let agent: String?
 
     /// The tool's name when it can be drawn as written, otherwise a plain word in its place.
     var toolTitle: String { Self.isShowable(tool, multiline: false) ? tool : "Tool" }
@@ -238,6 +299,7 @@ struct Ask: Equatable {
         self.tool = tool
         self.input = input
         self.digest = AnswerProtocol.digest(tool: tool, input: toolInput)
+        self.agent = (object["agent_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.kind = Self.kind(tool: tool, input: toolInput)
     }
 
@@ -251,13 +313,12 @@ struct Ask: Equatable {
             guard isShowable(text, multiline: true) else { return .terminalOnly(text: "Question") }
             // The question's short label, drawn before it. One that cannot be drawn as written is
             // left out: the question says everything without it.
-            var header = (questions[0]["header"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-            if !isShowable(header, multiline: false) || columns(header) > maxHeaderColumns { header = "" }
+            let header = cleanHeader(questions[0])
             // It stands beside the question, which wraps in the room that is left: its own
             // columns, and three for its padding and the gap after it.
             let questionWidth = wrapAt - (header.isEmpty ? 0 : columns(header) + 3)
             let listed = questions[0]["options"] as? [[String: Any]] ?? []
-            let options = listed.map { Option(label: $0["label"] as? String ?? "", detail: $0["description"] as? String ?? "") }
+            let options = options(listed)
             // A description wraps under its label, whole. All the rows together have to fit.
             let optionLines = options.reduce(0) { $0 + 1 + ($1.detail.isEmpty ? 0 : wordWrappedLines($1.detail, at: optionWrapAt)) }
             let visible = questions[0]["multiSelect"] as? Bool != true
@@ -276,6 +337,16 @@ struct Ask: Equatable {
         default:
             return display(tool: tool, input: input).map { .permission($0) } ?? .permissionHidden(partial(input: input))
         }
+    }
+
+    /// A question's short label, or "" when it cannot be drawn as written or is too wide.
+    private static func cleanHeader(_ question: [String: Any]) -> String {
+        let header = (question["header"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+        return !isShowable(header, multiline: false) || columns(header) > maxHeaderColumns ? "" : header
+    }
+
+    private static func options(_ listed: [[String: Any]]) -> [Option] {
+        listed.map { Option(label: $0["label"] as? String ?? "", detail: $0["description"] as? String ?? "") }
     }
 
     /// Everything a permission request says, or nil when the panel cannot show all of it exactly
@@ -302,14 +373,19 @@ struct Ask: Equatable {
     }
 
     /// Whether `text` draws as written: every character visible, in order, on the line it is on.
-    /// Controls and invisible characters draw as nothing or as a line break; right-to-left text
-    /// and the marks that steer it reorder what stands next to them; a stack of combining marks
-    /// paints over other lines. A request carrying any of those cannot be judged from the screen.
+    /// Controls and invisible characters, blank-looking letters among them, draw as nothing or as
+    /// a line break; right-to-left text and the marks that steer it reorder what stands next to
+    /// them; a stack of combining marks paints over other lines. A request carrying any of those
+    /// cannot be judged from the screen.
     static func isShowable(_ text: String, multiline: Bool) -> Bool {
         text.allSatisfy { character in
             if character == "\n" { return multiline }
             if character == " " { return true }
-            guard character.unicodeScalars.count <= 4 else { return false }
+            guard character.unicodeScalars.count <= 4, let first = character.unicodeScalars.first else { return false }
+            // One that starts with a default-ignorable scalar (the Hangul fillers among them) or
+            // the blank Braille pattern draws as nothing. Behind a visible one, as an emoji's
+            // variation selector, such a scalar only changes how that one looks.
+            if first.properties.isDefaultIgnorableCodePoint || first == "\u{2800}" { return false }
             return character.unicodeScalars.allSatisfy { scalar in
                 switch scalar.properties.generalCategory {
                 case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator, .privateUse, .surrogate, .unassigned:

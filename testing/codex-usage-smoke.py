@@ -26,6 +26,9 @@ enum CodexEventStore {
     static func configuredJournal(environment: [String: String], home: URL) -> URL? { nil }
 }
 struct GitPlace { let checkout: String }
+enum Projects {
+    static func remote(of checkout: String) -> String? { fatalError("Codex usage must not read project remotes") }
+}
 enum AgentStore {
     enum Kind { case main, sub }
     static func classify(_ path: String, root: String) -> Kind? { nil }

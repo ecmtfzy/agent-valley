@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import SwiftUI
 
 /// The History page of the panel: what the API would have charged, by stretch of time and by
@@ -48,13 +49,13 @@ struct HistoryPage: View {
                     pick = HistoryPick(span: span, anchor: pick.day ?? pick.anchor, project: pick.project)
                 }))
             }
-            if let problem = ledger.problem { problemLine(problem) }
-            if let exportProblem { problemLine(exportProblem) }
+            if let problem = ledger.problem { ProblemLine(text: problem) }
+            if let exportProblem { ProblemLine(text: exportProblem) }
             if let reading = ledger.reading {
                 Text(verbatim: Format.readingHistory(reading)).foregroundStyle(.white.opacity(0.6))
             } else {
                 stretch
-                if let project = pick.project {
+                if let project = report.projectName {
                     Text(verbatim: project).bold().lineLimit(1)
                 }
                 if report.ready {
@@ -84,14 +85,6 @@ struct HistoryPage: View {
 
     private func rebuild() {
         report = HistoryReport.make(slice, pick: pick, calendar: calendar, home: home)
-    }
-
-    // Not orange: orange is what is picked.
-    private func problemLine(_ problem: String) -> some View {
-        Label { Text(verbatim: problem).foregroundStyle(.white.opacity(0.8)) } icon: {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LimitMeter.color(.critical))
-        }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - The report
@@ -279,6 +272,18 @@ struct HistoryPage: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// What went wrong on a page, as History and the Library say it. Not orange: orange is what is picked.
+struct ProblemLine: View {
+    let text: String
+
+    var body: some View {
+        Label { Text(verbatim: text).foregroundStyle(.white.opacity(0.8)) } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LimitMeter.color(.critical))
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

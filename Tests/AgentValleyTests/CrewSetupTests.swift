@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import XCTest
 @testable import AgentValley
 
@@ -285,6 +286,22 @@ final class CrewSetupTests: XCTestCase {
         XCTAssertEqual(read(appSupportConfig), "theme = x\n" + CrewSetup.ghosttyLines.joined(separator: "\n") + "\nfont-size = 13")
     }
 
+    // The name tags ask Ghostty's config by the terminal the hook names: a Ghostty without our
+    // font line would draw each tag as boxes, so its sessions get plain names.
+    func testNameTagsAskGhosttysConfigByTheTerminalTheHookNames() throws {
+        try write("the font", to: "Library/Fonts/AgentValleyCrew.ttf")
+        try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: installedFont.path)
+        func tags(_ terminal: String?, pid: Int32? = getpid()) -> Bool {
+            AgentStore.terminalDrawsTags(CrewIntroRequest(event: "SessionStart", session: "s", cwd: "/", agentType: "", pid: pid, terminal: terminal),
+                                         home: home, bundled: font)
+        }
+        XCTAssertTrue(tags("Apple_Terminal"))
+        XCTAssertFalse(tags("ghostty"))
+        try write(CrewSetup.ghosttyLines.joined(separator: "\n") + "\n", to: ".config/ghostty/config")
+        XCTAssertTrue(tags("ghostty"))
+        XCTAssertFalse(tags(nil, pid: nil), "no Claude Code process to find the terminal by")
+    }
+
     // A terminal keeps the fonts it has seen until it quits: a face the old font lacks would be
     // an empty box. Things in hand wait for this app's font and a terminal opened after it.
     func testThingsInHandWaitForTheFontAndATerminalOpenedAfterIt() throws {
@@ -372,7 +389,7 @@ final class CrewSetupTests: XCTestCase {
         XCTAssertNotNil(SafeJSON.object(file))
         let found = try XCTUnwrap(CrewSetup.oauthAccount(in: file))
         XCTAssertEqual(found as NSDictionary, SafeJSON.object(Data(account.utf8))! as NSDictionary)
-        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": found]), "Max 20x")
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": found]), "Ultra")
         XCTAssertNil(CrewSetup.oauthAccount(in: Data(#"{"projects": {\#(noise)}}"#.utf8)))
         XCTAssertNil(CrewSetup.oauthAccount(in: Data(#"{"oauthAccount": {"organizationType": "claude_max", "x": {"#.utf8)))
         // A null account is no plan, never the next object along.
@@ -423,9 +440,11 @@ final class CrewSetupTests: XCTestCase {
         let lead = try run(["status"], input: input, columns: "98")
         XCTAssertTrue(lead.lines.first?.hasPrefix(CrewFont.character(.lead(LeadLook(face: 1, hair: 2, shirt: 3)), .working)) == true, "\(lead.lines)")
 
-        // The plan, from the account in Claude Code's own file.
+        // The plan, from the account in Claude Code's own file, leads the limits on the second line.
         try write(#"{"projects": {}, "oauthAccount": {"organizationType": "claude_pro"}}"#, to: ".claude.json")
-        XCTAssertTrue(try run(["status"], input: input, columns: "98").lines.first?.contains(" · Pro") == true)
+        let plan = try run(["status"], input: input, columns: "98").lines
+            .map { $0.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression) }
+        XCTAssertTrue(plan.last?.hasPrefix("Pro  5h ") == true, "\(plan)")
 
         let garbage = try run(["status"], input: "garbage")
         XCTAssertEqual(garbage.status, 0)

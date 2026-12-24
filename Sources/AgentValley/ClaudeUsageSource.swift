@@ -131,28 +131,37 @@ final class ClaudeCLIUsageSource: PlanLimitsSource {
     private let command: () -> Command?
     private let timeout: TimeInterval
     private let terminationGrace: TimeInterval
+    private let plan: () -> String?
     private let queue: DispatchQueue
 
-    convenience init() { self.init(command: Self.helperCommand) }
+    convenience init() {
+        self.init(command: Self.helperCommand, plan: { KeychainLimitsSource.plan() })
+    }
 
     /// The command/queue seam permits real subprocess cleanup tests without
     /// reading account state or running the actual Claude CLI.
     init(command: @escaping () -> Command?, timeout: TimeInterval = ClaudeCLIUsageSource.timeout,
          terminationGrace: TimeInterval = 4,
+         plan: @escaping () -> String? = { nil },
          queue: DispatchQueue = .global(qos: .utility)) {
         self.command = command
         self.timeout = max(0.01, timeout.isFinite ? timeout : Self.timeout)
         self.terminationGrace = max(0.01, terminationGrace.isFinite ? terminationGrace : 4)
+        self.plan = plan
         self.queue = queue
     }
 
     func fetch(_ done: @escaping (Result<PlanLimits, LimitsFailure>) -> Void) -> () -> Void {
         let flight = Flight()
-        queue.async { [command, timeout, terminationGrace] in
+        queue.async { [command, timeout, terminationGrace, plan] in
             guard !flight.isCancelled else { return }
             let result: Result<PlanLimits, LimitsFailure>
             if let command = command(), !flight.isCancelled {
-                result = Self.run(command, flight: flight, timeout: timeout, grace: terminationGrace)
+                result = Self.run(command, flight: flight, timeout: timeout, grace: terminationGrace).map {
+                    var limits = $0
+                    limits.plan = plan()
+                    return limits
+                }
             } else {
                 result = .failure(.offline)
             }

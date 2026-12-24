@@ -1,9 +1,9 @@
 import { CopyCommand } from '@/components/copy-command';
 import { HeroScreen } from '@/components/hero-screen';
+import { Clock } from '@/components/clock';
 import { Icon } from '@/components/icons';
 import { Mascot } from '@/components/mascot';
 import { Button } from '@/components/ui/button';
-import { TrickOrTreat } from '@/components/trick-or-treat';
 import { Word } from '@/components/word';
 
 // Product Hunt's #4 of the day badge (24 Oct 2026), their embed code as they give it, image from
@@ -83,7 +83,7 @@ export function Terms({ needs = true }: { needs?: boolean }) {
       <p className="mt-4 font-mono text-[.9375rem]">
         <strong className="font-semibold text-accent-text">Free</strong> · <a href="https://github.com/morsechimwai/agent-valley">Open source</a>
         {/* Beside the picture the column is too narrow for one line: what it needs goes on its own. */}
-        {needs && <><span className="min-[900px]:hidden"> · </span><span className="min-[900px]:block">macOS 15 or later · <span className="nw">For MacBooks with a notch</span></span></>}
+        {needs && <><span className="min-[900px]:hidden"> · </span><span className="min-[900px]:block">macOS 15 or later · <span className="nw">With or without a notch</span></span></>}
       </p>
       <p className="small">Signed, and Apple checked our papers.</p>
     </>
@@ -94,28 +94,8 @@ export function Terms({ needs = true }: { needs?: boolean }) {
 export function OnPhone() {
   return (
     <p className="mt-4 hidden font-mono text-[.9375rem] font-semibold text-accent-text [@media(hover:none)_and_(pointer:coarse)]:block">
-      Reading this on a phone? We only fit in a MacBook&apos;s notch. Open this page on your Mac, or <a href="#updates">get updates</a> for later.
+      Reading this on a phone? We only live on a Mac. Open this page on your Mac, or <a href="#updates">get updates</a> for later.
     </p>
-  );
-}
-
-// Halloween dusk on the wallpaper, under the panel: three bats over the setting sun, and a spider
-// let down on its thread from under the notch, with a note in pen.
-function Night() {
-  return (
-    <div className="night hw" aria-hidden="true">
-      {['b1', 'b2', 'b3'].map((b) => (
-        <span key={b} className={`m wave bat ${b}`}>
-          <img src="/mascots/bat-0.svg" alt="" fetchPriority="high" />
-          <img src="/mascots/bat-1.svg" alt="" fetchPriority="high" />
-        </span>
-      ))}
-      <span className="web">
-        <i className="silk" />
-        <img className="spider" src="/mascots/spider.svg" alt="" fetchPriority="high" />
-      </span>
-      <p className="spider-note">He moved in last week. Pays no rent.</p>
-    </div>
   );
 }
 
@@ -129,7 +109,6 @@ function ScreenDrawing() {
         <span className="menus"><i /><i /><i /></span>
         <span className="status"><i className="battery" /><span className="clock">Thu 9:41</span></span>
       </div>
-      <Night />
       <p className="notch-note" aria-hidden="true">
         {/* The pen of the row's note on the task (sections/rows.tsx), turned to point up. */}
         <svg viewBox="0 0 72 80">
@@ -149,49 +128,53 @@ function ScreenDrawing() {
               <img src="/mascots/afro-working.svg" alt="" />
             </span>
           </span>
-          <span className="p-icons"><Icon id="mute" /><Icon id="pin" /><Icon id="chart" /><Icon id="help" /><Icon id="gear" /></span>
+          <span className="p-icons"><Icon id="speaker" /><Icon id="pin" /><Icon id="chart" /><Icon id="help" /><Icon id="gear" /></span>
         </div>
-        <div className="p-head wait-only"><em>1 needs you</em><span className="extra"> · 3 working</span></div>
-        <div className="p-head after-only">4 working</div>
+        <div className="p-head"><em>1 needs you</em><span className="extra"> · 3 working</span></div>
         {/* The ALL tab puts each project's line over its cards (0.2.10). */}
-        <p className="p-group not-hw">shop-web · 2 sessions</p>
+        <p className="p-group">shop-web · 2 sessions</p>
         </div>
-        <div className="p-card not-hw" aria-hidden="true">
+        <div className="p-card" aria-hidden="true">
           <Mascot who="guru" pose="wave" dot />
           <div>
             <p className="p-line">
-              <b className="t">Deploy preview build <Icon id="out" /></b>
-              <span><em>needs you</em> <span className="model">Sonnet 5.5</span> <Icon id="eyeoff" className="model" /></span>
+              <b className="t">Deploy preview <Icon id="out" /></b>
+              <span><em>needs you</em> <span className="p-wait"><Clock from={25} /></span> <span className="model">Sonnet 5.5</span> <Icon id="eyeoff" className="model" /></span>
             </p>
             <p className="p-dim"><Icon id="branch" />preview</p>
             <p>&gt; Bash git push origin preview</p>
-            <span className="p-go">Go to Terminal</span>
+            {/* As the app has it until the plugin is in: the second button leads to Install the plugin. */}
+            <span className="p-go">Go to Terminal</span> <span className="p-go p-next">Answer here next time</span>
           </div>
         </div>
-        <TrickOrTreat />
-        <p className="p-group hw" aria-hidden="true">shop-web · 1 session</p>
-        <div className="p-card" aria-hidden="true">
+        <div className="p-card team" aria-hidden="true">
           <Mascot who="walrus" pose="work" holds="reading" />
           <div>
             <p className="p-line"><b className="t">Refactor checkout flow <Icon id="out" /></b><span><span className="tick">3m 16s</span> <span className="model">Opus 5.5</span></span></p>
             <p className="p-dim"><Icon id="branch" />checkout-refactor</p>
             <p>&gt; Read index.tsx</p>
           </div>
-          <Mascot who="afro" pose="work" holds="searching" />
-          <div>
-            <p className="p-line"><b>Map payment call sites</b><span><span className="tick">2m 56s</span> <span className="model">Haiku 5.5</span></span></p>
-            <p className="p-line p-dim"><span>&gt; Grep PaymentIntent · 1 step</span><span>Explore</span></p>
-          </div>
-          <Mascot who="beatnik" pose="work" holds="typing" />
-          <div>
-            <p className="p-line"><b>Write cart total tests</b><span><span className="tick">1m 08s</span> <span className="model">Sonnet 5.5</span></span></p>
-            <p className="p-dim">&gt; Edit cart.test.ts · 4 steps</p>
+          {/* The sub-agents one step in, on the app's pixel lines from the lead (0.3.5). */}
+          <div className="p-subs">
+            <div className="p-sub">
+              <Mascot who="afro" pose="work" holds="searching" />
+              <div>
+                <p className="p-line"><b>Map payment call sites</b><span><span className="tick">2m 56s</span> <span className="model">Haiku 5.5</span></span></p>
+                <p className="p-line p-dim"><span>&gt; Grep PaymentIntent · 1 step</span><span>Explore</span></p>
+              </div>
+            </div>
+            <div className="p-sub">
+              <Mascot who="beatnik" pose="work" holds="typing" />
+              <div>
+                <p className="p-line"><b>Write cart total tests</b><span><span className="tick">1m 08s</span> <span className="model">Sonnet 5.5</span></span></p>
+                <p className="p-dim">&gt; Edit cart.test.ts · 4 steps</p>
+              </div>
+            </div>
           </div>
         </div>
-        <i className="lights hw" aria-hidden="true"><b /><b /></i>
       </div>
       <div className="bar" aria-hidden="true">
-        <span className="wing"><Mascot who="guru" pose="wave" className="wait-only" eager /><Mascot who="guru" pose="work" holds="running" className="after-only" /><span className="count wait-only">1</span></span>
+        <span className="wing"><Mascot who="guru" pose="wave" eager /><span className="count">1</span></span>
         <span className="lens" />
         <span className="wing"><span className="gauge" /></span>
       </div>

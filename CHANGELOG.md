@@ -1,5 +1,159 @@
 # Changelog
 
+## 0.3.35 — 2026-12-03
+
+- The plugin that answers from the notch has three hooks now. The fourth waited at the end of a turn while you were Away with a phone paired. The iPhone app is gone, and Away mode and that hook go with it. Allow and Deny from the notch and the crew's names work as before.
+- A plugin installed before this update still has the fourth hook. It ends at once, as it always did when you weren't Away.
+- When you answer a plan from the notch, its card says "Approved" or "Kept planning", not "Allowed once" or "Denied".
+- A request with a letter in it that draws as nothing, such as a Hangul filler or a blank Braille pattern, is asked in your terminal instead of the notch, so nothing in it can hide from you.
+
+## 0.3.34 — 2026-11-03
+
+- If you pay for Claude Code per use, with an API key or through Bedrock, Vertex, Foundry or a gateway, the app shows what today has cost at API prices where your plan limits would be: on the bar, at the top of the panel, in settings and in the terminal's status line. A small badge says how you pay, and the count starts again at midnight. When some sessions run on a plan and others pay per use, the plan's limits are shown.
+- The crew's name tags in Claude's replies are a round face and the name in bold. Ghostty showed seams in the old tags.
+- Limits are rings now, in the status line and in the panel.
+- In iTerm the plan badge has no thin lines through it any more. Reopen your terminal app once after the update to see the new look.
+
+## 0.3.33 — 2026-11-01
+
+- The status line in your terminal has two rows now, like the panel. The top one is this session: its face, the model and how full the context is. The one under it is your plan: its orange badge, then its limits.
+
+## 0.3.32 — 2026-11-01
+
+- When a session ends its turn with a shell or a monitor still running in the background, its card says so again, "1 shell, 1 monitor running", instead of "idle". Claude Code 2.1.312 and later mark such a session in a way the app did not read, so it lost track of the session: its background jobs and the jump to its terminal went missing.
+- A state Claude Code adds in some later version no longer does that. The app keeps the session, and types nothing into its terminal until an update says what the new state means.
+
+## 0.3.31 — 2026-11-01
+
+- Claude renamed its plans on 30 October: Max 20x is now Ultra, and Max 5x is just Max. The status line and the panel use the new names. Ultra has no 5-hour limit, so there the ring on the bar shows the weekly limit, and Plan limits shows the weekly one alone.
+- Your plan's name is an orange badge now, after the model in Claude Code's status line and before the limits in the panel.
+- The bars in the status line have round ends, like the panel's. The used part is in your terminal's text colour, so they read on a light theme too. Reopen your terminal app once after the update to see the badge and the new bars.
+
+## 0.3.30 — 2026-10-31
+
+- A session that was closed in a folder that is gone, such as a workspace you deleted, leaves the panel at once. It used to stay up to a day when a sub-agent had handed back something you had not opened.
+- Idle sessions get the hide button too. Hiding one clears it from the list: what its sub-agents handed back counts as read and stays in the Library, and the card comes back if the session starts working again. A session with a server or a monitor still running keeps its card.
+
+## 0.3.29 — 2026-10-30
+
+- A session whose worktree folder was removed while it was still listed stays under its project. It used to get a project line of its own, so one project could show up twice.
+
+## 0.3.28 — 2026-10-30
+
+- Settings pages in a new order: General, Claude Code, Sounds, Shortcuts, Symbols, About. Setting up Claude Code comes right after General, and About, with its update dot, is always last.
+- At the top of the panel, History now comes before the Library. With Token use off, History's button goes and the Library and the gear stay where they were.
+
+## 0.3.27 — 2026-10-30
+
+- On a Mac with the Dynamic Island, the open panel grows out of Apple's island, its top edge where the island's is, so it no longer drops a few points as it opens. Its top row has more room over it and beside it, and its corners are a little less round, to sit around the cards inside.
+
+## 0.3.26 — 2026-10-30
+
+- The Library button at the top of the panel is a white symbol like the ones beside it, books on a shelf, and so is each shelf in the Library.
+- The ? button is gone from the top of the panel, which leaves five buttons there. What the symbols mean is now the Symbols page in Settings. The ? key still opens it, on its Keys page.
+
+## 0.3.25 — 2026-10-30
+
+- Library: every report a sub-agent hands back is kept until its project folder is gone. Open it from the stack of books at the top of the panel, pick a project, then a book. A book is one Claude Code session and opens as a PDF, one chapter per report, with what the sub-agent was asked at the end of each. The first time, the Library reads every report still on your Mac.
+- The green book on a lead's row survives a restart: what you haven't read is still new, and what you have read stays read. Right after this update it starts empty.
+- Sub-agents now open their report with a short "In short" paragraph in plain words, for whoever reads the Library later. It comes with the note the app adds when a sub-agent starts, also when Crew names in Claude Code is off.
+- In Claude Code's chat, Claude writes our names as small name tags with our faces, drawn by the crew font, when the terminal can show them. A Name tags switch under Crew names in Settings turns them off: copied out of the terminal, a tag turns into three boxes. Ghostty gets tags only when its config has the font's line.
+- Click a project's line on the All page to fold its cards away, and again to bring them back. A card that needs you stays out. The fold lasts until the app quits.
+- Ready for the new MacBook Pro with the Dynamic Island: there the bar is a floating pill around Apple's island, a short "needs you" pill drops down when someone waits, and the panel opens as a floating card. Macs with a notch, or without one, look as before. Nobody here has one of those Macs yet: if something looks off on yours, Report a bug sends your screen's numbers with it.
+- Every page of a PDF, from History or from the Library, carries a faint slanted logo. A report of all projects is named "All projects", not after the app.
+
+## 0.3.24 — 2026-10-29
+
+- Skip on "where did you hear about us?" puts the question away for a week, not for good. It asks once more, and then your answer, or that you skipped again, goes out once, the same way as the daily count: the answer, the app's version and whether it came on the second ask. A Skip pressed in 0.3.23 stays as it was: nothing goes out, and the question doesn't come back.
+- A week after that question is done, the panel asks how we're doing, in one to five stars. The stars go out once, the same way: the stars, the app's version and whether it came on the second ask. Skip works the same: once more a week later, then the skip goes out instead. After a star, Write a few words opens a page on agentvalley.app for a review for our site; what you write there leaves only when you send it from that page.
+- Both show, and send, only while Send a daily count is on in About.
+
+## 0.3.23 — 2026-10-29
+
+- The panel asks one thing, once: where you heard about us. Pick Product Hunt, Facebook, X, Bluesky, Reddit, GitHub, Google, A friend or Other, or press Skip. A pick goes out once, the same way as the daily count: the answer and the app's version, nothing else. Skip sends nothing. Either way the question is gone for good. It only shows while Send a daily count is on in About.
+
+## 0.3.22 — 2026-10-29
+
+- A lead's card shows its task list under the step it is on, in Claude Code's own marks: a tick for done, a filled square for the one under way, an empty square for what is left. A list longer than five folds its done tasks into one line, like "3 tasks done", and ends with "+2 more". The list goes once every task is done, and while the agent waits on you.
+- A background job that serves on a port, like `npm run dev` or `python3 -m http.server 8000`, shows a small server sending out waves instead of the green screen. Other commands keep the screen. When every job left running is a server, the bar shows the server too. The ? legend has the server and the three task marks.
+
+## 0.3.21 — 2026-10-28
+
+- The envelope is a green book now. When a sub-agent finishes, the book on its lead's row says how many are new, like "2 done 1 new". Click the book to open it: each sub-agent that handed something back is a document named after its task, like fix-tax-rounding.md, with who wrote it, how long ago and its first two lines. Read all shows what it was asked and everything it handed back. Shut the book and they all fold away.
+- Documents and the Asked box show Markdown as it was written, every character kept. Headings and bold read bold, code is shaded, and the marks themselves (##, **, backticks) stay where they are, drawn faint. Nothing in them is a link.
+- A document counts as seen after about five seconds in sight, not the moment the panel opens, so a pointer passing over the notch no longer marks it read. While you read, nothing folds away under you.
+- A volume slider in Settings › Sounds, for the crew's voices and the chimes, from 0 to 125%. Above 100% a clip is turned up as far as it goes without breaking up.
+- Faye's afro stops at her ears: no more hair along her jaw.
+
+## 0.3.20 — 2026-10-28
+
+- While an agent thinks between steps, its row says where it is headed instead of a bare "Thinking": the last line it wrote or thought, like "Next I read MascotView.swift to see how a look becomes a drawn character." Before it has written anything, the row names the step it just finished: "Thinking · after Read PanelView.swift". Same in the notch and in Claude Code's agent list.
+
+## 0.3.19 — 2026-10-28
+
+- The ? legend is shorter, and shows every picture the panel uses: what we hold for each tool (Read, Edit, Bash, Grep, Agent), the envelope, the green screen of a job left running, a Monitor's eye, and the coffee on the bar.
+
+## 0.3.18 — 2026-10-28
+
+- The Mascots page of the ? legend shows the sealed envelope too: it holds the sub-agents that finished. What one just handed back waits under it, and a click on the envelope lists them all.
+
+## 0.3.17 — 2026-10-28
+
+- The Bar page of the ? legend says what the small green screen beside the coffee means: something an agent left running in the background, like a dev server. It looks like the terminal we hold for a command, so it read as one of us still at work.
+
+## 0.3.16 — 2026-10-28
+
+- History tells projects apart by where they are, not by their folder's name. Two projects that share a name are two lines now, each with the folder it sits in, like website · work and website · play. Before, they were one line, and one bill in the PDF.
+- A project you moved or renamed stays one line, under its new name, back to its first day. History knows it by the project's git remote, such as its GitHub address, or, with no remote, by a Claude Code session that was working in the folder when you renamed it.
+- Folders a session went into, like site or src, count toward the project the session began in, instead of showing up as projects of their own.
+
+## 0.3.15 — 2026-10-28
+
+- Claude Code knows your crew by the names the notch gives them. The lead hands an Explore job to Faye by name, and Faye reports back to the lead by name, each in their own voice and in the language you write in. The code, commits and files they write stay as they would be without it. It needs the plugin that answers from the notch, and starts with your next Claude Code session. Turn it off with Crew names in Claude Code in Settings, under Answer from the notch.
+- See what a sub-agent was asked: the triangle on a working sub-agent's row opens Asked, the whole prompt its lead gave it.
+- When a sub-agent finishes, what it handed back waits under the envelope until you have seen it: who brought it, how long ago, the first two lines, and Read all for the rest. After that it folds to one line.
+- A sub-agent waiting on a job of its own stays at work now, instead of looking done.
+
+## 0.3.14 — 2026-10-27
+
+- The app now sends us one count a day, so we know how many Macs run it. It says the app version, the macOS version, and whether it's this Mac's first day. No name, no ID, nothing about your sessions or code. Turn it off with Send a daily count in Settings, About. The details are at agentvalley.app/privacy.
+- About has two new rows: Privacy opens that page, and Licenses opens ours and Sparkle's.
+
+## 0.3.13 — 2026-10-27
+
+- We look on GitHub for a new version once an hour now, not once a day, so the green dot on the gear shows up soon after a release. We still ask before we install anything.
+
+## 0.3.12 — 2026-10-27
+
+- When a sub-agent asks for permission, only its own row says needs you now, with Allow and Deny under it. The lead's row used to say it too, with a second Go to button, and the bar counted one prompt as two.
+- This needs the plugin that answers from the notch. Without it the notch can't tell which agent asked, so the lead says needs you as before.
+
+## 0.3.11 — 2026-10-27
+
+- The sub-agent rows in Claude Code's terminal wear the notch's own marks now: the same folder before the project and the same branch before the branch name, and a worktree shows the worktree mark, as in the panel. Before, they had a box and a fork that didn't say much.
+- The marks come in a new version of our font. Reopen your terminal once after the update to see them; until then the rows keep the old ones.
+
+## 0.3.10 — 2026-10-27
+
+- Claude Code's list of sub-agents fits your terminal now. With three or more, each takes one line, and a finished one always does, so none drops off the bottom where you can't scroll to it.
+- Each line says what that sub-agent is doing right now: Find the login code · Read login.ts, and Thinking between steps. When they all run on the same model, the lines leave the model out to make room.
+
+## 0.3.9 — 2026-10-27
+
+- When a sub-agent asks for something the notch can't show in full, the prompt now comes up in your terminal at once. Before, the notch told you to answer in the terminal while the terminal showed nothing for up to ten minutes.
+- Hide a sub-agent's request in the notch and the terminal asks right away too.
+
+## 0.3.8 — 2026-10-26
+
+- Open the envelope of finished sub-agents and they sit inside it now: one step further in, each on a line from the envelope, not from the lead. The lead's line ends at the envelope.
+
+## 0.3.7 — 2026-10-26
+
+- Answering from the notch takes one press now. Settings › Claude Code has an Install the plugin button: it runs Claude Code's own `claude plugin` command, and the switch turns on once the plugin is in. Then start Claude Code again; sessions already open don't have it.
+- Until then, a session that waits on you shows Answer here next time beside Go to its app, and it takes you to that button.
+- Rather paste the command yourself? It's still there to copy, and we turn the switch on when we see the plugin arrive.
+- We run `claude plugin` only when you press Install, never on our own.
+
 ## 0.3.6 — 2026-10-26
 
 - Export PDF writes a plain statement of work now, one you can hand a client as it is: the project and the period at the top, the total at API prices beside them, a bar for each day, what each agent and each model cost, and a line for every session or project. Our mark sits small in the bottom-right corner. Our faces stay out of it.

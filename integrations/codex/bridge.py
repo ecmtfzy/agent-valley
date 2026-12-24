@@ -341,7 +341,7 @@ def main():
     parser.add_argument("action", choices=("emit", "config"))
     parser.add_argument("--events", required=True, help="Absolute path to the local event journal")
     parser.add_argument("--answers", action="store_true", help="Relay PermissionRequest to the existing notch Allow/Deny buttons")
-    parser.add_argument("--messages", action="store_true", help="Relay Stop to the existing Away message queue when Away is on")
+    parser.add_argument("--messages", action="store_true", help="Compatibility Stop relay; requires an explicitly enabled local receiver (disabled by default)")
     parser.add_argument("--display-inputs", action="store_true", help="Keep bounded local tool step text for the shared card display")
     args = parser.parse_args()
     if args.action == "config":

@@ -238,6 +238,12 @@ enum ExitWatch {
 final class NotchState: ObservableObject {
     @Published var expanded = false
     @Published var contentHeight: CGFloat = 0
+    /// Where Apple's Dynamic Island is on the screen the panel sits on. Nil on a notch or a plain screen.
+    @Published var appleIsland: CGRect?
+    /// The island is showing its alert pill for a moment.
+    @Published var alerting = false
+    /// Counts the times someone starts waiting. The island answers each with an alert.
+    @Published var alerts = 0
     @Published var barHeight: CGFloat = 32
     @Published var notchWidth: CGFloat = 180
     @Published var screenFrame = CGRect.zero
@@ -251,23 +257,32 @@ final class NotchState: ObservableObject {
     /// The settings stand where the list was. The legend at the head of the list goes as they
     /// open, by whichever of the four ways in: left up, it was still there on the way back,
     /// and "← Agents" had to be pressed a second time to reach the agents. History goes too:
-    /// one page at a time.
+    /// one page at a time, and the Library with it.
     @Published var showingSettings = false {
-        didSet { if showingSettings { showingLegend = false; showingHistory = false } }
+        didSet { if showingSettings { showingHistory = false; showingLibrary = false } }
     }
     /// History stands where the list was, as the settings do.
     @Published var showingHistory = false {
-        didSet { if showingHistory { showingLegend = false; showingSettings = false } }
+        didSet { if showingHistory { showingSettings = false; showingLibrary = false } }
     }
+    /// The Library too: the books the sub-agents handed back, by project.
+    @Published var showingLibrary = false {
+        didSet { if showingLibrary { showingSettings = false; showingHistory = false } }
+    }
+    /// The shelf open on the Library page, or nil for every shelf. Kept while the page is, as
+    /// History's pick is; the page opened anew starts on its shelves.
+    @Published var libraryShelf: String?
     /// What is picked on the History page. Kept while the page is, so that a pointer that
     /// strayed finds it again; a page opened anew starts afresh.
     @Published var historyPick = HistoryPick()
     /// A page stands where the list was: the keys and the bands about sessions are put away.
-    var showingPage: Bool { showingSettings || showingHistory }
+    var showingPage: Bool { showingSettings || showingHistory || showingLibrary }
     /// The page of the settings last read. Remembered while the app runs.
     @Published var settingsTab = SettingsTab.general
     /// Whether the folded idle sessions are listed. Remembered while the app runs.
     @Published var idleExpanded = false
+    /// The projects whose line the person has clicked shut, by `projectKey`. Remembered while the app runs.
+    @Published var shutProjects: Set<String> = []
     /// The first opening ever, which the app does by itself to show where it lives.
     @Published var introducing = false
     /// When the panel last opened, or nil while it is shut. Answer buttons arm a moment after.
@@ -283,29 +298,41 @@ final class NotchState: ObservableObject {
     @Published var selected: String?
     /// The shortcut is switched on and the system would not give it, as when another app has it.
     @Published var shortcutTaken = false
-    /// The legend is shown at the head of the list. Put away again when the panel shuts.
-    @Published var showingLegend = false
+    /// The legend is the Symbols page of the settings.
+    var showingLegend: Bool { showingSettings && settingsTab == .symbols }
     /// The page of the legend last read. Remembered while the app runs.
     @Published var legendTab = LegendTab.mascots
     /// The last key the list has to act on itself, because only it knows what is on screen:
     /// an answer, hiding the chosen session, unfolding its finished agents.
     @Published var keyed: Keyed?
-    /// The sessions whose finished agents are listed. Remembered while the app runs.
-    @Published var doneExpanded: Set<String> = []
+    /// Whether each session's done lines are listed under its book, as the person last set
+    /// it. None: listed, unless the list folds them to fit. Remembered while the app runs.
+    @Published var doneShown: [String: Bool] = [:]
+    /// The finished sub-agents whose hand-back box shows all of it, by row id. For this opening
+    /// only: a box read here is a line at the next.
+    @Published var readingAll: Set<String> = []
+    /// The working sub-agents whose Asked box is open, by row id. Only a live row's id counts.
+    @Published var askedOpen: Set<String> = []
+
+    /// Once the panel has finished closing, what was for that opening only is put away: the
+    /// first-launch words and the hand-backs left read whole.
+    func finishedClosing() {
+        introducing = false
+        readingAll = []
+    }
 
     /// A key for the list, pressed at `at` on the session the arrow keys are on now.
     func press(_ command: KeyCommand, at: Date) {
         keyed = Keyed(serial: (keyed?.serial ?? 0) + 1, command: command, at: at, card: selected)
     }
 
-    /// Shows the legend or puts it away. From the settings it is shown, whatever it was left at:
-    /// putting away a legend nobody could see did nothing. By its key it opens on the keys:
-    /// that is what the key is said to list, and no key turns the pages.
+    /// The Symbols page of the settings, or back to the agents from it. By its key it opens on
+    /// the keys: that is what the key is said to list, and no key turns the pages.
     func toggleLegend(byKey: Bool = false) {
-        showingLegend = showingPage || !showingLegend
-        showingSettings = false
-        showingHistory = false
-        if byKey, showingLegend { legendTab = .keys }
+        if showingLegend { return showingSettings = false }
+        settingsTab = .symbols
+        showingSettings = true
+        if byKey { legendTab = .keys }
     }
 
     /// History, opened afresh: this month, every project, nothing picked.
@@ -319,7 +346,26 @@ final class NotchState: ObservableObject {
         if showingHistory { showingHistory = false } else { openHistory() }
     }
 
-    /// The "Token use" switch. Off, History has nothing to show and goes.
+    /// Its button: the Library opens on its shelves, or from the Library back to the list.
+    func toggleLibrary() {
+        if showingLibrary {
+            showingLibrary = false
+        } else {
+            libraryShelf = nil
+            showingLibrary = true
+        }
+    }
+
+    /// Every page goes and the list is back: once the panel has stayed shut, or the keys walk
+    /// the sessions.
+    func putPagesAway() {
+        showingSettings = false
+        showingHistory = false
+        showingLibrary = false
+    }
+
+    /// The "Token use" switch. Off, History has nothing to show and goes. The Library stays: it
+    /// keeps its own books.
     func tokenUse(_ on: Bool) {
         if !on { showingHistory = false }
     }
@@ -455,6 +501,11 @@ final class NotchWindowController: NSObject {
     private var heightWatch: AnyCancellable?
     /// What the window is sized for. `state.expanded` follows one run-loop turn later and drives the animation.
     private var isExpanded = false
+    /// Like `isExpanded`: what the window is sized for while the island's alert shows.
+    private var isAlerting = false
+    private var alertWatch: AnyCancellable?
+    private var waitWatch: AnyCancellable?
+    private var alertEnd: DispatchWorkItem?
     /// The bar beside the notch, and the island as it will be once it settles, in screen coordinates.
     private var barFrame = CGRect.zero
     private var islandFrame = CGRect.zero
@@ -462,6 +513,7 @@ final class NotchWindowController: NSObject {
     private let limits: PlanLimitsClient
     private let codexLimits: PlanLimitsClient
     private let answers: AnswerStore
+    private let store: AgentStore
     /// For the "Token use" switch, which History hangs on.
     private let settings: Settings
     private let updates: Updates
@@ -470,6 +522,8 @@ final class NotchWindowController: NSObject {
     private var leadLooksWatch: AnyCancellable?
     /// The bytes last written for `crew status`, so a refresh that changes nothing writes nothing.
     private var lastLeadLooks: Data?
+    private var spendWatch: AnyCancellable?
+    private var lastSpend: Data?
     /// The panel opened by itself and stays until the cursor has been over it once.
     private var held = false
     /// The island at the last look for the cursor, and the place it shrank from under it.
@@ -484,16 +538,18 @@ final class NotchWindowController: NSObject {
     /// Takes the panel back from the settings to the agents some time after it has shut.
     private var leaveSettings: DispatchWorkItem?
 
-    init(store: AgentStore, settings: Settings, limits: PlanLimitsClient, codexLimits: PlanLimitsClient, answers: AnswerStore, sound: SoundPlayer, usage: UsageLedger, updates: Updates,
-         away: AwayWatch = AwayWatch(desk: StopDesk(), lastInput: { .distantPast }), desk: StopDesk = StopDesk()) {
+    init(store: AgentStore, settings: Settings, limits: PlanLimitsClient, codexLimits: PlanLimitsClient, answers: AnswerStore, sound: SoundPlayer, usage: UsageLedger, updates: Updates) {
         self.limits = limits
         self.codexLimits = codexLimits
         self.answers = answers
+        self.store = store
         self.settings = settings
         self.updates = updates
         let state = self.state
         cards = {
-            AgentStore.arrange(AgentStore.ordered(AgentStore.showing(answers.overlay(store.sessions), hidden: state.hidden), by: settings.grouping), idle: settings.idleSessions, keeping: answers.settledSessions)
+            let shown = AgentStore.ordered(AgentStore.showing(answers.overlay(store.sessions), hidden: state.hidden), by: settings.grouping)
+            return AgentStore.arrange(shown, idle: settings.idleSessions, keeping: answers.settledSessions.union(HandBack.holding(shown, openedAt: state.openedAt)),
+                                      shut: settings.grouping == .projects ? state.shutProjects : [])
                 .walked(idleExpanded: state.idleExpanded)
         }
         super.init()
@@ -510,6 +566,18 @@ final class NotchWindowController: NSObject {
                 self.lastLeadLooks = data
             }
         }
+        // And how each open session pays, when per use, with today's cost: the terminal shows it
+        // where plan limits would go.
+        spendWatch = Publishers.Merge(store.$sessions.map { _ in () }, limits.objectWillChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                let open = self.store.sessions.filter { !$0.closed }.map(\.id)
+                let data = CrewSetup.spendData(self.limits.payPerUse(of: open), now: Date())
+                if data != self.lastSpend, (try? CrewSetup.writeSpend(data, home: FileManager.default.homeDirectoryForCurrentUser)) != nil {
+                    self.lastSpend = data
+                }
+            }
         panel.isOpaque = false
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.backgroundColor = .clear
@@ -520,7 +588,7 @@ final class NotchWindowController: NSObject {
         // This app is never the active one, and its buttons' only explanations are their tooltips.
         panel.allowsToolTipsWhenApplicationIsInactive = true
 
-        let host = NSHostingView(rootView: PanelView(store: store, state: state, settings: settings, limits: limits, codexLimits: codexLimits, answers: answers, sound: sound, usage: usage, updates: updates, away: away, desk: desk))
+        let host = NSHostingView(rootView: PanelView(store: store, state: state, settings: settings, limits: limits, codexLimits: codexLimits, answers: answers, sound: sound, usage: usage, updates: updates))
         host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = false
         let container = HoverView()
@@ -537,6 +605,7 @@ final class NotchWindowController: NSObject {
         heightWatch = state.$contentHeight.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.layout()
         }
+        alertWatch = state.$alerts.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.alert() }
         NotificationCenter.default.addObserver(self, selector: #selector(layout), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         // On the next turn of the loop: a @Published value is sent before it is stored.
         displayWatch = settings.$display.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.layout() }
@@ -560,6 +629,10 @@ final class NotchWindowController: NSObject {
             guard let self, let hotkey = self.hotkey else { return }
             let had = hotkey.setEnabled(on, key: key)
             self.state.shortcutTaken = on && !had
+        }
+        // Nobody waits any more: an island's alert has nobody left to name, and goes at once.
+        waitWatch = store.$sessions.combineLatest(answers.$pending).receive(on: DispatchQueue.main).sink { [weak self] _ in
+            if self?.anyoneWaiting == false { self?.endAlert() }
         }
         if firstLaunch, !pinnedAtLaunch {
             held = true
@@ -588,15 +661,50 @@ final class NotchWindowController: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + EntryWatch.dwell, execute: work)
     }
 
+    /// Someone waits on the person, held requests of the answer plugin included.
+    private var anyoneWaiting: Bool { AgentStore.barState(answers.overlay(store.sessions)).waiting > 0 }
+
+    /// Shows the alert pill for `IslandGeometry.alertShown`; a newer alert starts the time over.
+    private func alert() {
+        guard IslandGeometry.shouldAlert(island: state.appleIsland != nil, expanded: isExpanded) else { return }
+        alertEnd?.cancel()
+        isAlerting = true
+        layout()
+        // Unless something ended the alert in this same turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isAlerting else { return }
+            self.state.alerting = true
+        }
+        let end = DispatchWorkItem { [weak self] in self?.endAlert() }
+        alertEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + IslandGeometry.alertShown, execute: end)
+    }
+
+    private func clearAlert() {
+        alertEnd?.cancel()
+        alertEnd = nil
+        isAlerting = false
+        state.alerting = false
+    }
+
+    private func endAlert() {
+        guard isAlerting || state.alerting else { return }
+        clearAlert()
+        layout()
+    }
+
     private func setExpanded(_ expanded: Bool) {
         isExpanded = expanded
+        // Opening answers the alert: it ends now, before the window takes the open size.
+        if expanded { clearAlert() }
         // The plugin list and the old 0.1 may have changed since: the person may just have run the command.
         if expanded { answers.checkPlugin(); updates.lookForOldCopy() }
         openings += expanded ? 1 : 0
         layout()
         // One turn later the window already has its new size, so the island is the only thing that animates.
         DispatchQueue.main.async { [state] in
-            if expanded { state.opens += 1 }
+            // Opened again before the close settled, `finishedClosing` never ran: what was read whole was for the last opening.
+            if expanded { state.opens += 1; state.readingAll = [] }
             state.expanded = expanded
             state.openedAt = expanded ? Date() : nil
         }
@@ -617,14 +725,12 @@ final class NotchWindowController: NSObject {
         // still closing would show through the fade.
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
             guard let self, !self.isExpanded else { return }
-            self.state.introducing = false
-            self.state.showingLegend = false
+            self.state.finishedClosing()
         }
-        // The settings and History stay a little longer, for a pointer that only strayed.
+        // The pages stay a little longer, for a pointer that only strayed.
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isExpanded else { return }
-            self.state.showingSettings = false
-            self.state.showingHistory = false
+            self.state.putPagesAway()
         }
         leaveSettings = work
         DispatchQueue.main.asyncAfter(deadline: .now() + EntryWatch.settingsLinger, execute: work)
@@ -639,8 +745,7 @@ final class NotchWindowController: NSObject {
         entering = nil
         state.keyboard = true
         // The sessions are what the keys walk.
-        state.showingSettings = false
-        state.showingHistory = false
+        state.putPagesAway()
         state.selected = KeyCommand.start(in: cards())
         if !isExpanded {
             setExpanded(true)
@@ -743,22 +848,35 @@ final class NotchWindowController: NSObject {
         if state.displays != displays { state.displays = displays }
         guard let index = NotchGeometry.screenIndex(notchHeights: screens.map(\.safeAreaInsets.top), ids: ids, chosen: settings.display) else { return }
         let screen = screens[index]
+        let apple = IslandGeometry.appleIsland(safeAperture: screen.safeAperture, cutout: screen.cutout, screen: screen.frame)
+        if state.appleIsland != apple { state.appleIsland = apple }
+        // No island on this screen (say, an external display was picked): an alert showing has nothing to sit on.
+        if apple == nil, isAlerting || state.alerting { clearAlert() }
         let hasNotch = screen.safeAreaInsets.top > 0
-        let barHeight = hasNotch ? screen.safeAreaInsets.top : max(24, screen.frame.maxY - screen.visibleFrame.maxY)
-        var notchWidth: CGFloat = 180
-        if hasNotch, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+        let barHeight = apple?.height ?? (hasNotch ? screen.safeAreaInsets.top : max(24, screen.frame.maxY - screen.visibleFrame.maxY))
+        var notchWidth: CGFloat = apple?.width ?? 180
+        if apple == nil, hasNotch, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
             notchWidth = screen.frame.width - left.width - right.width
         }
         if state.barHeight != barHeight { state.barHeight = barHeight }
         if state.notchWidth != notchWidth { state.notchWidth = notchWidth }
         if state.screenFrame != screen.frame { state.screenFrame = screen.frame }
 
-        barFrame = NotchGeometry.collapsedFrame(screen: screen.frame, notchWidth: notchWidth, barHeight: barHeight)
-        islandFrame = isExpanded
-            ? NotchGeometry.openFrame(screen: screen.frame, barHeight: barHeight, contentHeight: state.contentHeight)
-            : barFrame
-        // Shut, the window is the bar and the shoulders it flares out into on either side.
-        let target = isExpanded ? NotchGeometry.stageFrame(around: islandFrame) : barFrame.insetBy(dx: -NotchGeometry.shoulder, dy: 0)
+        let target: CGRect
+        if let apple {
+            let frames = IslandGeometry.frames(screen: screen.frame, apple: apple, expanded: isExpanded, alerting: isAlerting,
+                                               contentHeight: state.contentHeight)
+            barFrame = frames.bar
+            islandFrame = frames.island
+            target = frames.window
+        } else {
+            barFrame = NotchGeometry.collapsedFrame(screen: screen.frame, notchWidth: notchWidth, barHeight: barHeight)
+            islandFrame = isExpanded
+                ? NotchGeometry.openFrame(screen: screen.frame, barHeight: barHeight, contentHeight: state.contentHeight)
+                : barFrame
+            // Shut, the window is the bar and the shoulders it flares out into on either side.
+            target = isExpanded ? NotchGeometry.stageFrame(around: islandFrame) : barFrame.insetBy(dx: -NotchGeometry.shoulder, dy: 0)
+        }
 
         // Grow at once so the island never draws outside its window; shrink only after it has settled.
         settle?.cancel()
@@ -781,5 +899,22 @@ extension NSScreen {
         guard let number = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
               let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    /// How the top edge is cut, from AppKit's private `_notchFrame` and `_isSafeAperture`. Asked only
+    /// where the screen answers to them; a missing one reads as nil, never as a crash. Asked by
+    /// their own names, so that KVC calls the very methods checked for.
+    var cutout: CGRect? {
+        responds(to: NSSelectorFromString("_notchFrame")) ? NSScreen.rect(from: value(forKey: "_notchFrame")) : nil
+    }
+
+    var safeAperture: Bool? {
+        responds(to: NSSelectorFromString("_isSafeAperture")) ? value(forKey: "_isSafeAperture") as? Bool : nil
+    }
+
+    /// `rectValue` throws on a value that holds anything but a rectangle: checked first.
+    static func rect(from value: Any?) -> CGRect? {
+        guard let value = value as? NSValue, String(cString: value.objCType).hasPrefix("{CGRect") else { return nil }
+        return value.rectValue
     }
 }

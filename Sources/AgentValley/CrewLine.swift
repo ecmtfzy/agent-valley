@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import Foundation
 
 /// The text Claude Code's terminal shows under the prompt: the lead's face, model and plan, then
@@ -101,18 +102,21 @@ enum CrewLine {
         return (full, cells - full)
     }
 
-    /// "Max 20x" from what Claude Code keeps in `~/.claude.json`; nil when it names no plan.
+    /// "Ultra" from what Claude Code keeps in `~/.claude.json`; nil when it names no plan. The
+    /// plan's own name goes first. Without it, the older fields, read with the names Claude gave
+    /// the plans on 30 October 2026: Max 20x is Ultra, Max 5x just Max.
     static func plan(fromClaudeJSON json: [String: Any]?) -> String? {
-        guard let account = json?["oauthAccount"] as? [String: Any],
-              let type = account["organizationType"] as? String else { return nil }
+        guard let account = json?["oauthAccount"] as? [String: Any] else { return nil }
+        let shown = cut(clean(account["planDisplayName"]), to: 20)
+        if !shown.isEmpty { return shown }
+        guard let type = account["organizationType"] as? String else { return nil }
         let name = type.replacingOccurrences(of: "claude_", with: "")
         guard let first = name.first else { return nil }
-        let kind = first.uppercased() + name.dropFirst()
-        let tier = account["organizationRateLimitTier"] as? String ?? ""
-        let multiplier = tier.split(separator: "_").first { part in
-            part.hasSuffix("x") && !part.dropLast().isEmpty && part.dropLast().allSatisfy(\.isNumber)
+        if name == "max" {
+            let tier = account["organizationRateLimitTier"] as? String ?? ""
+            return tier.split(separator: "_").contains("20x") ? "Ultra" : "Max"
         }
-        return multiplier.map { "\(kind) \($0)" } ?? kind
+        return first.uppercased() + name.dropFirst()
     }
 
     /// The top line and, when there is anything to measure, the meters below it.
@@ -120,8 +124,11 @@ enum CrewLine {
     /// `look`: nil while the app has given the session no lead. `atWork`: its turn is open.
     /// `newFont`: the terminal has the font with things in hand and the bar's pictures; without
     /// it a face stands in for each picture, Sunny where there is no look.
+    /// `solidBadge`: the terminal is iTerm, which takes the plan badge's solid set.
+    /// `spend`: the session pays per use, as the app saw it: how, and today's cost when known.
+    /// It takes the plan's place, unless Claude Code brought plan limits after all.
     static func status(_ input: [String: Any], columns: Int, plan: String?, look: LeadLook?, holding: Activity? = nil,
-                       atWork: Bool = false, newFont: Bool = true, now: Date) -> String {
+                       atWork: Bool = false, newFont: Bool = true, solidBadge: Bool = false, spend: (via: String, today: Double?)? = nil, now: Date) -> String {
         let model = (input["model"] as? [String: Any])?["display_name"] as? String ?? ""
         // As on the bar: a limit run out sends the crew off, unless someone works on past it.
         // With no lead yet, nobody has sat down, and the coffee waits.
@@ -133,47 +140,57 @@ enum CrewLine {
                 picture = (.mug, "On standby")
             }
         }
-        var top = picture?.0.character ?? CrewFont.character(.lead(look ?? LeadLook()), .working, holding: holding)
-        // The picture's word goes after the plan, as quiet as it.
-        let after = [plan.flatMap { $0.isEmpty ? nil : $0 }, picture?.1].compactMap { $0 }.joined(separator: " · ")
-        if !model.isEmpty {
-            top += "  " + Style.bold + model + Style.reset
-            if !after.isEmpty { top += Style.faint + " · " + after + Style.reset }
-        } else if !after.isEmpty {
-            top += "  " + Style.faint + after + Style.reset
+        let face = picture?.0.character ?? CrewFont.character(.lead(look ?? LeadLook()), .working, holding: holding)
+        // The plan on the panel's badge where the font has one for it; else as quiet text.
+        let limits = [("five_hour", "5h"), ("seven_day", "7d")].compactMap { key, name in limit(input, key).map { (name, $0) } }
+        let spend = limits.isEmpty ? spend : nil
+        let badge = newFont && spend == nil ? plan.flatMap(CrewFont.Badge.init(plan:)) : nil
+        var planText = badge?.text(solid: solidBadge) ?? plan.flatMap { $0.isEmpty ? nil : Style.faint + $0 + Style.reset }
+        if let spend {
+            planText = Style.faint + spend.via + Style.reset
+                + (spend.today.map { Style.faint + " · Today " + Style.reset + Style.bold + Format.spentToday($0) + Style.reset } ?? "")
+        }
+        let context = (input["context_window"] as? [String: Any]).flatMap { window in
+            number(window["used_percentage"]).map { (used: $0, size: number(window["context_window_size"]) ?? 0) }
         }
 
+        // Two lines, as the panel has them: this session on top, as its card (face, model,
+        // context); below, the plan and its limits, as the status row. With no limits the plan
+        // stays on top.
         let room = columns - 9
         let layouts: [(bar: Int, tokens: Bool, gap: String)] = [
             (10, true, "  │  "), (8, true, " │ "), (6, true, " │ "), (6, false, " │ "), (4, false, " │ "),
         ]
-        var bottom = ""
+        var lines: [String] = []
         for layout in layouts {
-            bottom = meters(input, bar: layout.bar, tokens: layout.tokens, gap: layout.gap, now: now)
-            if width(bottom) <= room { break }
+            var top = face, first = true
+            func add(_ text: String, dot: Bool = true) {
+                top += first || !dot ? "  " : Style.faint + " · " + Style.reset
+                top += text
+                first = false
+            }
+            if !model.isEmpty { add(Style.bold + model + Style.reset) }
+            if limits.isEmpty, let planText { add(planText, dot: badge == nil) }
+            if let word = picture?.1 { add(Style.faint + word + Style.reset) }
+            if let context {
+                let tail = layout.tokens && context.size > 0 ? "\(short(context.used / 100 * context.size))/\(short(context.size))" : ""
+                add(meter("context", PlanLimit(usedPercent: context.used, resetsAt: nil), cells: layout.bar, tail: tail, round: newFont, now: now))
+            }
+            lines = [top]
+            if !limits.isEmpty {
+                let meters = limits.map { name, limit in
+                    meter(name, limit, cells: layout.bar, tail: limit.resetLabel(now: now).map { "↻ " + $0 } ?? "", round: newFont, now: now)
+                }
+                lines.append((planText.map { $0 + "  " } ?? "") + meters.joined(separator: Style.faint + layout.gap + Style.reset))
+            }
+            if lines.allSatisfy({ width($0) <= room }) { break }
         }
-        return bottom.isEmpty ? top : top + "\n" + bottom
+        return lines.joined(separator: "\n")
     }
 
     private static func number(_ value: Any?) -> Double? {
         guard let value = (value as? NSNumber)?.doubleValue, value.isFinite, abs(value) < 1e12 else { return nil }
         return value
-    }
-
-    private static func meters(_ input: [String: Any], bar cells: Int, tokens: Bool, gap: String, now: Date) -> String {
-        var parts: [String] = []
-        let context = input["context_window"] as? [String: Any]
-        if let used = number(context?["used_percentage"]) {
-            let size = number(context?["context_window_size"]) ?? 0
-            let tail = tokens && size > 0 ? "\(short(used / 100 * size))/\(short(size))" : ""
-            parts.append(meter("context", PlanLimit(usedPercent: used, resetsAt: nil), cells: cells, tail: tail, now: now))
-        }
-        for (key, name) in [("five_hour", "5h"), ("seven_day", "7d")] {
-            guard let limit = limit(input, key) else { continue }
-            let tail = limit.resetLabel(now: now).map { "↻ " + $0 } ?? ""
-            parts.append(meter(name, limit, cells: cells, tail: tail, now: now))
-        }
-        return parts.joined(separator: Style.faint + gap + Style.reset)
     }
 
     /// One plan window of what Claude Code hands the status line: `five_hour` or `seven_day`.
@@ -183,13 +200,15 @@ enum CrewLine {
         return PlanLimit(usedPercent: used, resetsAt: number(window["resets_at"]).map { Date(timeIntervalSince1970: $0) })
     }
 
-    private static func meter(_ name: String, _ limit: PlanLimit, cells: Int, tail: String, now: Date) -> String {
+    /// `round`: the font's ring, one character, its used arc in the text's colour.
+    private static func meter(_ name: String, _ limit: PlanLimit, cells: Int, tail: String, round: Bool, now: Date) -> String {
         let (full, empty) = bar(limit.usedPercent, cells: cells)
         var number = limit.percentLabel
         if limit.level == .critical { number = "[\(number)]" }
         number = (limit.level == .normal ? Style.bold : Style.bold + Style.yellow) + number + Style.reset
-        var text = Style.faint + name + Style.reset + " " + String(repeating: "━", count: full)
-            + Style.faint + String(repeating: "━", count: empty) + Style.reset + " " + number
+        let drawn = round ? CrewFont.Bar.text(limit.usedPercent)
+            : String(repeating: "━", count: full) + Style.faint + String(repeating: "━", count: empty) + Style.reset
+        var text = Style.faint + name + Style.reset + " " + drawn + " " + number
         if !tail.isEmpty { text += " " + Style.faint + tail + Style.reset }
         return text
     }
@@ -213,22 +232,32 @@ enum CrewLine {
     /// What Claude Code calls a sub-agent that has finished.
     private static let doneStatuses: Set<String> = ["completed", "failed", "killed", "idle"]
 
+    /// Claude Code's foot does not scroll, so rows past the screen are lost: from this many agents,
+    /// finished ones included, each row is one line.
+    static let compactFrom = 3
+
     /// One JSON line per sub-agent, `{"id": ..., "content": ...}`, drawn like the notch panel's row:
-    /// face, title, time and model; then folder and branch; then the current step.
-    /// `holding`: what the sub-agent of a task id has in hand while it works.
-    static func rows(_ input: [String: Any], now: Date, branch: (String) -> String, holding: (String) -> Activity? = { _ in nil }) -> [String] {
+    /// face, title, time and model; then folder and branch; then the current step. A finished agent's
+    /// row, and every row from `compactFrom` agents, is the first line alone, its step after the title.
+    /// `holding`: what the sub-agent of a task id has in hand while it works. `step`: its last step as
+    /// the panel's row says it ("Read login.ts"), read from its transcript; else Claude Code's label.
+    /// `newFont`: the terminal has the font with the panel's marks. `worktree`: a folder is a worktree's.
+    static func rows(_ input: [String: Any], now: Date, branch: (String) -> String,
+                     holding: (String) -> Activity? = { _ in nil }, step: (String) -> String? = { _ in nil },
+                     newFont: Bool = false, worktree: (String) -> Bool = { _ in false }) -> [String] {
         let tasks = input["tasks"] as? [[String: Any]] ?? []
         let columns = number(input["columns"]).map { Int($0) } ?? 80
         let room = columns - 6
-        // Only live agents count, as in the app's panel.
-        let oneLine = Format.oneLineRows(liveAgents: tasks.filter { !doneStatuses.contains($0["status"] as? String ?? "") }.count)
-        var branches: [String: String] = [:]
+        let oneLine = tasks.count >= compactFrom
+        // On one line, a model every agent shares says nothing a row needs: it gives its room to the step.
+        let sharedModel = oneLine && Set(tasks.map { Format.model(clean($0["model"])) }).count == 1
+        var places: [String: String] = [:]
         return tasks.compactMap { task in
             guard let id = task["id"] as? String else { return nil }
             let agentType = clean(task["agentType"])
             let description = clean(task["description"])
             let title = [description, agentType, clean(task["agent"])].first { !$0.isEmpty } ?? ""
-            let model = Format.model(clean(task["model"]))
+            let model = sharedModel ? "" : Format.model(clean(task["model"]))
 
             let pose: CrewPose, when: String, whenStyle: String
             let status = task["status"] as? String ?? ""
@@ -242,12 +271,22 @@ enum CrewLine {
                 (pose, when, whenStyle) = (.working, elapsed(min(1e9, max(0, now.timeIntervalSince1970 - start / 1000))), "")
             }
 
+            // What it does now, the part of the row the person reads for. Claude Code's label says the
+            // task until the agent starts, so then there is none.
+            let label = clean(task["label"])
+            let doing = done ? "" : step(id).map(clean).flatMap { $0.isEmpty ? nil : $0 } ?? (label == description ? "" : label)
+
             // The face takes two cells, then two spaces; the title gets what is left.
             let modelPart = model.isEmpty ? 0 : 2 + width(model)
             let titleRoom = room - 4 - 2 - width(when) - modelPart
+            var head = Style.bold + cut(title, to: titleRoom) + Style.reset
+            if oneLine, !doing.isEmpty {
+                // On one line the step rides after the title, which gives it up to half the room.
+                let titleCut = min(width(title), max(titleRoom - 3 - width(doing), titleRoom / 2))
+                head = Style.bold + cut(title, to: titleCut) + Style.reset + " · " + cut(doing, to: max(0, titleRoom - titleCut - 3))
+            }
             var top = CrewFont.character(MascotKind(type: agentType), pose, holding: pose == .working ? holding(id) : nil) + "  "
-                + Style.bold + cut(title, to: titleRoom) + Style.reset
-                + "  " + whenStyle + when + Style.reset
+                + head + "  " + whenStyle + when + Style.reset
             if !model.isEmpty { top += "  " + Style.faint + model + Style.reset }
             // With almost no room even the face and the time overflow, so the whole line is cut.
             if width(top) > room {
@@ -255,18 +294,23 @@ enum CrewLine {
             }
             var lines = [top]
 
-            if !oneLine {
+            if !oneLine, !done {
                 let cwd = clean(task["cwd"])
                 if !cwd.isEmpty {
-                    let folder = (cwd as NSString).lastPathComponent
-                    let name = branches[cwd] ?? clean(branch(cwd))
-                    branches[cwd] = name
-                    let place = "▭ " + folder + (name.isEmpty ? "" : "  ⑂ " + name)
+                    let place = places[cwd] ?? {
+                        let folder = (cwd as NSString).lastPathComponent
+                        let name = clean(branch(cwd))
+                        guard newFont else { return "▭ " + folder + (name.isEmpty ? "" : "  ⑂ " + name) }
+                        // The panel's marks. Each takes two cells with its gap inside, so no space stands by one.
+                        typealias Mark = CrewFont.Mark
+                        return Mark.folder.character + folder + (name.isEmpty ? "" : "  " + Mark.branch.character + name
+                            + (worktree(cwd) ? Mark.worktree.character : ""))
+                    }()
+                    places[cwd] = place
                     lines.append("    " + Style.faint + cut(place, to: room - 4) + Style.reset)
                 }
-                let step = clean(task["label"])
-                if !step.isEmpty, step != description {
-                    lines.append("    " + cut("> " + step, to: room - 4) + Style.reset)
+                if !doing.isEmpty {
+                    lines.append("    " + cut("> " + doing, to: room - 4) + Style.reset)
                 }
             }
             // Rows of a finished agent are faint all through.
@@ -285,6 +329,13 @@ enum CrewLine {
     /// holds nothing either, and for a file that cannot be read.
     static func activity(transcript url: URL, now: Date) -> Activity? {
         openTurn(transcript: url, now: now).flatMap { Activity(tool: $0.openTools.last?.tool) }
+    }
+
+    /// What a row says its agent is doing this moment: its newest call still open, as the face
+    /// holds it; between calls, where it is headed, as the notch's row says it.
+    static func doing(_ turn: AgentInfo) -> String {
+        guard let call = turn.openTools.last else { return turn.betweenCalls }
+        return TranscriptReader.stepLabel(tool: call.tool, input: call.input as? [String: Any] ?? [:])
     }
 
     /// What the transcript's last lines say of a turn still going and not gone quiet, or nil.

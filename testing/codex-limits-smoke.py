@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run Codex quota parser, real subprocess transport and client checks with CLT.
 
-Compiles the production CodexPlanLimits, PlanLimits, PlanLimitsScope, SafeJSON and LimitResets
-logic. Only XCTest and Combine's observation wrappers are replaced. By default,
+Compiles the production CodexPlanLimits, PlanLimits, PlanLimitsScope, ClaudeUsageSource,
+SafeJSON, LimitResets and the pure Crew plan-name helpers. Only XCTest and Combine's
+observation wrappers are replaced. By default,
 subprocesses are temporary local Python fixtures: no account, daemon,
 authentication or network is read. Optional --live SCRIPT CODEX uses the same
 production source transport against an explicitly selected runtime helper/CLI.
@@ -26,11 +27,29 @@ SCOPE = ROOT / "Sources/AgentValley/PlanLimitsScope.swift"
 TESTS = ROOT / "Tests/AgentValleyTests/CodexPlanLimitsTests.swift"
 LEGACY_TESTS = [ROOT / "Tests/AgentValleyTests/PlanLimitsTests.swift",
                 ROOT / "Tests/AgentValleyTests/PlanLimitsClientTests.swift",
-                ROOT / "Tests/AgentValleyTests/PlanLimitsScopeTests.swift"]
+                ROOT / "Tests/AgentValleyTests/PlanLimitsScopeTests.swift",
+                ROOT / "Tests/AgentValleyTests/ClaudeUsageSourceTests.swift"]
+CREW_SETUP = ROOT / "Sources/AgentValley/CrewSetup.swift"
+CREW_LINE = ROOT / "Sources/AgentValley/CrewLine.swift"
+
+
+def plan_helpers(setup: str, line: str) -> str:
+    # Extract the production pure methods verbatim; their surrounding types also
+    # include terminal/UI operations that this account-free harness never needs.
+    def method(name: str) -> str:
+        match = re.search(r"^    (?:private )?static func " + name + r"\(.*?^    \}", setup, re.M | re.S)
+        assert match, f"Missing CrewSetup.{name}"
+        return match.group(0)
+    line_start = line.index("    private static let wideRanges:")
+    line_end = line.index("    /// The top line and, when there is anything to measure,")
+    return ("import Foundation\nenum CrewSetup {\n" +
+            "\n".join(method(name) for name in ("configDir", "claudeJSON", "oauthAccount")) +
+            "\n}\nenum CrewLine {\n" + line[line_start:line_end] + "\n}\n")
 
 
 def main():
-    original = {path: path.read_bytes() for path in [SOURCE, CLIENT, CLAUDE_SOURCE, SCOPE, TESTS] + LEGACY_TESTS}
+    original = {path: path.read_bytes() for path in
+                [SOURCE, CLIENT, CLAUDE_SOURCE, SCOPE, TESTS, CREW_SETUP, CREW_LINE] + LEGACY_TESTS}
     header = ROOT / "Sources/AgentValley/HeaderView.swift"
     reset_enum = re.search(r"enum LimitResets: Hashable \{.*?\n\}", header.read_text(), re.S).group(0)
     assertions = runpy.run_path(str(ROOT / "testing/codex-runtime-smoke.py"))["ASSERTIONS"]
@@ -66,6 +85,7 @@ protocol ObservableObject: AnyObject {}
 """)
     (OUT / "Assertions.swift").write_text(assertions)
     (OUT / "LimitResets.swift").write_text(reset_enum + "\n")
+    (OUT / "PlanNameHelpers.swift").write_text(plan_helpers(original[CREW_SETUP].decode(), original[CREW_LINE].decode()))
     entries = []
     for test_file in [TESTS] + LEGACY_TESTS:
         tests = original[test_file].decode()
@@ -114,6 +134,7 @@ exit(failed == 0 ? 0 : 1)
                "-module-cache-path", str(OUT / "module-cache"), str(SOURCE), str(CLIENT), str(CLAUDE_SOURCE), str(SCOPE),
                str(ROOT / "Sources/AgentValley/SafeJSON.swift"), str(OUT / "ObservationStubs.swift"),
                str(OUT / "Assertions.swift"), str(OUT / "LimitResets.swift"),
+               str(OUT / "PlanNameHelpers.swift"),
                *[str(OUT / path.name) for path in [TESTS] + LEGACY_TESTS], str(OUT / "main.swift"),
                "-o", str(binary)]
     subprocess.run(command, cwd=ROOT, env=environment, check=True)

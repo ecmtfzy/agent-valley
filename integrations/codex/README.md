@@ -72,13 +72,14 @@ commands retain the interpreter path used here.
 mkdir -p build/codex-setup
 python3 /Applications/AgentValley.app/Contents/Resources/codex/bridge.py config \
   --events "$HOME/Library/Application Support/AgentValley/codex/events.jsonl" \
-  --answers --messages --display-inputs \
+  --answers --display-inputs \
   > build/codex-setup/agentvalley-hooks.json
 ```
 
-The optional flags enable the existing notch approval controls, Away message
-relay, and tool-step summaries respectively. Omit them for lifecycle observation
-only. Review the data-handling section below before enabling tool-step summaries.
+The optional flags enable the existing notch approval controls and tool-step
+summaries. Omit them for lifecycle observation only. Existing `--messages` handlers
+remain compatible with the optional Codex Stop queue, which is disabled by default.
+Review the data-handling section below before enabling tool-step summaries.
 
 Merge the generated event groups into the hook configuration used by your Codex
 installation. The tested CLI reads `$CODEX_HOME/hooks.json`, normally
@@ -116,12 +117,14 @@ prevents session collisions; it is not a displayed label.
 | Name click, Go to, keyboard navigation | Existing OwnerApp behavior with a verified desktop thread link |
 | Token footer and History | Real token counts from tracked local Codex rollouts |
 | Plan limits | Read-only Codex account quota, using the existing meters |
-| Existing phone/Away delivery backend | Stop-hook relay into the existing StopDesk queue |
+| Legacy `--messages` transport | Optional Codex-only StopDesk queue; disabled by default |
 
-The message path reuses upstream's phone/Away infrastructure. It does not add a
-visible composer, input window, or messaging interaction. A queued user message is
-delivered through the Stop hook only while Away is enabled. Without Away or a
-queued message, this path supplies no new instruction.
+Upstream 0.3.35 removed phone messaging and Away mode. The Codex Stop transport
+is retained for existing hook configurations, but there is no sender or activation
+control in this release. It requires an explicitly enabled receiver and queued user
+words; otherwise a Stop gets no decision and the turn ends normally. Old Claude
+Stop hooks are rejected without a decision, including when a stale `away` flag
+exists. The current Claude plugin has no Stop hook.
 
 ## Lifecycle and approvals
 
@@ -349,8 +352,9 @@ Manual real-session checks on macOS have also verified the shared approval card,
 Deny, Allow once, return to working before a long command finishes, idle after
 completion, History imports, and simultaneous Claude/Codex quota rows. These
 checks used real account responses; no account-specific data is needed by the
-regression fixtures. Paired-phone end-to-end delivery and visual confirmation of
-the Go-to destination are not covered by those checks.
+regression fixtures. The optional Stop queue is covered by fixture socket tests;
+phone messaging is no longer included. Visual confirmation of the Go-to
+destination is not covered by those checks.
 
 ## Maintaining the fork
 

@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import AppKit
 import Combine
 import SwiftUI
@@ -113,6 +114,172 @@ enum Format {
         task.isEmpty || type == "general-purpose" ? nil : type.split(separator: ":").last.map(String.init)
     }
 
+    /// The crew member a type is drawn as, by the same rule as its face; any other type goes
+    /// by its own name, less the plugin's.
+    static func crewName(type: String) -> String {
+        switch MascotKind(type: type) {
+        case .general: return "Felix"
+        case .explore: return "Faye"
+        case .plan: return "Judy"
+        default: return type.split(separator: ":").last.map(String.init) ?? type
+        }
+    }
+
+    static func handedBack(type: String) -> String {
+        "\(crewName(type: type)) handed back"
+    }
+
+    /// Who handed a document back and how long ago, beside its name.
+    static func docBy(type: String, age: TimeInterval) -> String {
+        "\(crewName(type: type)) · \(handedBackAge(age))"
+    }
+
+    /// What a document in the book is called: its task as a Markdown file's name, in lower-case
+    /// words joined by dashes and cut on a word to fit the box's first line beside who wrote it.
+    static func docName(task: String, type: String) -> String {
+        var words: [String] = [], word = ""
+        for c in rowTitle(task: task, type: type).lowercased() {
+            if c.isLetter || c.isNumber { word.append(c) } else if !word.isEmpty { words.append(word); word = "" }
+        }
+        if !word.isEmpty { words.append(word) }
+        var name = ""
+        for w in words {
+            let next = name.isEmpty ? w : name + "-" + w
+            if next.count > 30 {
+                if name.isEmpty { name = String(w.prefix(30)) }
+                break
+            }
+            name = next
+        }
+        return (name.isEmpty ? "handed-back" : name) + ".md"
+    }
+
+    /// What a sub-agent was asked or handed back, read as the Markdown it mostly is, with every
+    /// character kept: the marks stay, faint, so `src/**/*.ts` or `__init__` reads as written and
+    /// copies whole. Headings and bold are bold, italics italic, code shaded. Bold and italics
+    /// only on a word's edge, underscores never. No link: a click must not open what a model wrote.
+    static func markdown(_ text: String) -> AttributedString {
+        var out = AttributedString()
+        var fenced = false
+        // Split on "\n" as written, not as a Character: "\r\n" is one Character and would never split.
+        for (n, line) in text.components(separatedBy: "\n").enumerated() {
+            if n > 0 { out.append(AttributedString("\n")) }
+            let indent = String(line.prefix { $0 == " " })
+            var rest = String(line.dropFirst(indent.count))
+            if rest.hasPrefix("```") { fenced.toggle(); out.append(faint(line)); continue }
+            if fenced { out.append(code(line)); continue }
+            out.append(AttributedString(indent))
+            let hashes = rest.prefix { $0 == "#" }
+            let heading = hashes.count <= 6 && !hashes.isEmpty && rest.dropFirst(hashes.count).first == " "
+            if heading {
+                out.append(faint(hashes + " "))
+                rest = String(rest.dropFirst(hashes.count + 1))
+            } else if ["- ", "* ", "+ "].contains(where: rest.hasPrefix) {
+                out.append(faint(String(rest.prefix(2))))
+                rest = String(rest.dropFirst(2))
+            }
+            var words = marked(rest)
+            if heading {
+                for run in words.runs { words[run.range].inlinePresentationIntent = (run.inlinePresentationIntent ?? []).union(.stronglyEmphasized) }
+            }
+            out.append(words)
+        }
+        return out
+    }
+
+    /// Code, a link, bold, italics: bold and italics open after a space or "(" and close before a
+    /// space or punctuation, so a glob, a regex or `a*b*c` is left as it is.
+    // ponytail: each span is capped at a few hundred characters, and link words hold no "[", so 8 KB
+    // of marks that never close costs about 25 ms a draw, not a second. A longer span stays plain.
+    private static let marks = try! NSRegularExpression(pattern: "`[^`]{1,300}`|\\[[^\\[\\]]{1,300}\\]\\([^)\\s]{1,500}\\)"
+        + "|(?<![^\\s(])\\*\\*(?=\\S).{1,300}?(?<=\\S)\\*\\*(?![^\\s.,;:!?)])"
+        + "|(?<![^\\s(])\\*(?=[^\\s*]).{1,300}?(?<=[^\\s*])\\*(?![^\\s.,;:!?)])")
+
+    private static func marked(_ line: String) -> AttributedString {
+        var out = AttributedString()
+        var at = line.startIndex
+        for match in marks.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+            guard let range = Range(match.range, in: line) else { continue }
+            out.append(AttributedString(String(line[at..<range.lowerBound])))
+            let mark = String(line[range])
+            if mark.hasPrefix("`") {
+                out.append(faint("`")); out.append(code(String(mark.dropFirst().dropLast()))); out.append(faint("`"))
+            } else if mark.hasPrefix("["), let cut = mark.range(of: "](") {
+                out.append(faint("[")); out.append(AttributedString(String(mark[mark.index(after: mark.startIndex)..<cut.lowerBound])))
+                out.append(faint(String(mark[cut.lowerBound...])))
+            } else {
+                let stars = mark.hasPrefix("**") ? 2 : 1
+                var words = AttributedString(String(mark.dropFirst(stars).dropLast(stars)))
+                words.inlinePresentationIntent = stars == 2 ? .stronglyEmphasized : .emphasized
+                out.append(faint(String(mark.prefix(stars)))); out.append(words); out.append(faint(String(mark.suffix(stars))))
+            }
+            at = range.upperBound
+        }
+        out.append(AttributedString(String(line[at...])))
+        return out
+    }
+
+    private static func faint<S: StringProtocol>(_ text: S) -> AttributedString {
+        var out = AttributedString(String(text))
+        out.foregroundColor = Color.white.opacity(0.3)
+        return out
+    }
+
+    private static func code(_ text: String) -> AttributedString {
+        var out = AttributedString(text)
+        out.inlinePresentationIntent = .code
+        out.backgroundColor = Color.white.opacity(0.1)
+        return out
+    }
+
+    /// Beside "N done" on the book: how many of its documents nobody has looked at yet.
+    static func newDocs(_ count: Int) -> String {
+        "\(count) new"
+    }
+
+    /// What the sub-agent handed back, in one line; a plain line when it handed in no words.
+    static func handBackLine(_ info: AgentInfo) -> String {
+        let line = firstLine(info.handedBack)
+        return line.isEmpty ? "Handed back a result." : line
+    }
+
+    /// The first two lines of what the sub-agent handed back, as the box shows them; a plain line when it handed in no words.
+    static func handBackText(_ info: AgentInfo) -> String {
+        let lines = info.handedBack.split(whereSeparator: \.isNewline).filter { !$0.allSatisfy(\.isWhitespace) }.prefix(2).map(cleaned)
+        return lines.isEmpty ? "Handed back a result." : lines.joined(separator: "\n")
+    }
+
+    /// The first line with words in it, less a heading or quote mark and one list bullet,
+    /// cut at the length a step is.
+    static func firstLine(_ text: String) -> String {
+        guard let raw = text.split(whereSeparator: \.isNewline).first(where: { !$0.allSatisfy(\.isWhitespace) }) else { return "" }
+        return cleaned(raw)
+    }
+
+    private static func cleaned(_ raw: Substring) -> String {
+        var line = Substring(raw.drop(while: { $0 == "#" || $0 == ">" || $0 == " " }))
+        if line.hasPrefix("- ") || line.hasPrefix("* ") { line = line.dropFirst(2) }
+        let limit = TranscriptReader.stepDetailLimit
+        return line.count > limit ? String(line.prefix(limit)) + "…" : String(line)
+    }
+
+    /// A done row's line: the task, and what came back when something did.
+    static func doneLine(_ row: AgentRow) -> String {
+        let title = rowTitle(task: row.info.task, type: row.info.type)
+        return row.handsBack ? "\(title) → \(handBackLine(row.info))" : title
+    }
+
+    static func handedBackAge(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds)
+        if total < 60 { return "just now" }
+        return total < 3600 ? "\(total / 60)m ago" : "\(total / 3600)h ago"
+    }
+
+    /// What a screen reader says of a hand-back: who, then what.
+    static func handBackAloud(_ row: AgentRow) -> String {
+        "\(handedBack(type: row.info.type)): \(handBackLine(row.info))"
+    }
+
     /// What a row can do without: its type, unless that led as the title. It stands at the end
     /// of the row's second line and is the first to go.
     static func rowExtras(task: String, type: String) -> String {
@@ -152,7 +319,7 @@ enum Format {
         ("↑ ↓", "move between sessions"), ("return", "go to its app"),
         ("⌘↩", "allow once"), ("⌘⌫", "deny (skip a question)"),
         ("⌘1–⌘4", "pick an answer"), ("h", "hide the session"),
-        ("u", "show hidden ones"), ("d", "expand done agents"),
+        ("u", "show hidden ones"), ("d", "open or close the book"),
         ("i", "expand idle sessions"), ("p", "pin the panel"),
         (",", "settings"), ("?", "this list of keys"),
         ("t", "open History"), ("esc", "close"),
@@ -170,7 +337,7 @@ enum Format {
     /// Before any of that, what the panel is for: the one sentence that said so stood on the
     /// last page of the settings, and people handed the app went looking for it.
     static func intro(shortcut: ShortcutKey?) -> String {
-        "This panel shows what your agents are doing, and when one needs you. It opened by itself this once: point at it, then move away, and it closes. To open it again, point at the mascot at the top of the screen\(shortcut.map { ", or press \(Format.shortcut($0))" } ?? ""). The ? above explains the symbols."
+        "This panel shows what your agents are doing, and when one needs you. It opened by itself this once: point at it, then move away, and it closes. To open it again, point at the mascot at the top of the screen\(shortcut.map { ", or press \(Format.shortcut($0))" } ?? ""). Under the gear above, Symbols says what each picture means."
     }
 
     /// What an empty panel says, or nil when there is something to show or nothing has been read yet.
@@ -185,11 +352,33 @@ enum Format {
         // Switched off is a choice, not news: it is not said again in every glance.
         case .off: return nil
         case .unavailable: return "Plan limits unavailable"
-        case .loading, .limits: return nil
+        case .loading, .limits, .payPerUse: return nil
         }
     }
 
     static let limitsLoading = "Checking limits…"
+
+    /// Today's spend in the status row: "$4.27", or "—" while Token use is off and nothing counts it.
+    static func spentToday(_ dollars: Double?) -> String { dollars.map { String(format: "$%.2f", $0) } ?? "—" }
+
+    /// Today's spend on the shut bar, where the ring stands: four characters at most, as a wait is.
+    static func barSpend(_ dollars: Double) -> String {
+        if dollars < 9.95 { return String(format: "$%.1f", dollars) }
+        if dollars < 999.5 { return String(format: "$%.0f", dollars) }
+        return "$\(Int((dollars / 1000).rounded()))k"
+    }
+
+    static func payPerUseHelp(_ use: PayPerUse) -> String {
+        let start = "Paid per use (\(use.via)), so there are no plan limits."
+        guard let dollars = use.spentToday else { return start + " Turn on Token use in Settings to count what today cost." }
+        return start + " Spent today: \(spentToday(dollars)), at API prices, counted on this Mac."
+            + (use.unpriced ? " Some answers came from a model with no known price and are not counted." : "")
+    }
+
+    /// Under the switch when the login is paid per use.
+    static func payPerUseCaption(via: String) -> String {
+        "You pay per use (\(via)), so there are no plan limits. Shows what today has cost at API prices, counted from the sessions on this Mac. Nothing is sent anywhere."
+    }
 
     /// The sign the crew hangs up when a plan limit has run out: a few hours out fishing, or days away.
     static func fishingSign(weekly: Bool) -> String {
@@ -223,7 +412,7 @@ enum Format {
     static func limitsReason(_ failure: LimitsFailure, provider: PlanLimitsProvider = .claude) -> String {
         if provider == .codex {
             switch failure {
-            case .noLogin: return "No Codex account limits are available. Sign in with Codex first."
+            case .noLogin, .notSubscribed: return "No Codex account limits are available. Sign in with Codex first."
             case .loginExpired: return "The Codex login has expired. Sign in with Codex again."
             case .offline: return "Codex account limits are unavailable. Open Codex to check your account. \(limitsRetry)"
             case .refused: return "Codex could not read account limits. \(limitsRetry)"
@@ -233,6 +422,7 @@ enum Format {
         }
         switch failure {
         case .noLogin: return "No Claude Code login in Keychain. Sign in with Claude Code first."
+        case .notSubscribed: return "The Claude Code login in Keychain has no Claude plan, so there are no plan limits to show."
         case .loginExpired: return "Claude Code could not renew your login. Sign in with Claude Code again."
         case .offline: return "No connection to api.anthropic.com. \(limitsRetry)"
         case .refused(let status): return "api.anthropic.com answered with error \(status). \(limitsRetry)"
@@ -272,10 +462,11 @@ enum Format {
     static let notShown = "not shown"
 
     /// What stands for a moment where a request was, once it has ended.
-    static func settled(_ outcome: AnswerStore.Outcome) -> String {
+    static func settled(_ outcome: AnswerStore.Outcome, tool: String = "") -> String {
+        let plan = tool == "ExitPlanMode"
         switch outcome {
-        case .answered(.allow): return "Allowed once"
-        case .answered(.deny): return "Denied"
+        case .answered(.allow): return plan ? "Approved" : "Allowed once"
+        case .answered(.deny): return plan ? "Kept planning" : "Denied"
         case .answered(.option): return "Answered"
         // Skip sends word to Claude Code, where Hide sends none: the two looked alike.
         case .answered(.skip): return "Skipped. The agent was told."
@@ -412,6 +603,8 @@ enum Format {
         String(format: "%02d:00", hour)
     }
 
+    /// A volume, 0 to 1, as the slider shows it.
+    static func volume(_ value: Double) -> String { "\(Int((value * 100).rounded()))%" }
     static let soundsCaption = "A sound when an agent needs you and when a session finishes. Silent while the screen is locked."
     static let finishedCaption = "Only when the session had been working for \(Int(Sound.shortTurn)) seconds or more."
     static let remindCaption = "Repeats while an agent still waits and you have not opened the panel."
@@ -499,17 +692,40 @@ enum Format {
         return url.url!
     }
 
+    /// The built-in display's top edge, for a bug report: its size, the inset and the gap between
+    /// the menu bar's two sides that the panel is placed by, and the cutout and "safe aperture"
+    /// that AppKit keeps to itself. How a Mac with an island instead of a notch shows in these is
+    /// not known yet; its first reports will say.
+    static func screenReport(frame: CGRect, inset: CGFloat, gap: CGFloat?, cutout: CGRect?, safeAperture: Bool?) -> String {
+        func n(_ value: CGFloat) -> String { String(format: "%g", Double(value)) }
+        var parts = ["screen \(n(frame.width))x\(n(frame.height)) at \(n(frame.minX)),\(n(frame.minY))", "inset \(n(inset))"]
+        if let gap { parts.append("gap \(n(gap))") }
+        if let cutout { parts.append("cutout \(n(cutout.minX)),\(n(cutout.minY)) \(n(cutout.width))x\(n(cutout.height))") }
+        if let safeAperture { parts.append("aperture \(safeAperture ? "safe" : "no")") }
+        return parts.joined(separator: " ")
+    }
+
     /// The promise the app is built on, where a new owner will look for it. True with every
     /// switch on: it used to end "Changes nothing.", under a switch that answers Claude Code and
     /// another that reads the Keychain and goes online. What reaches further than reading is
     /// named, and each is off until its switch is turned on.
     /// `updates`: this copy checks for new versions, which a release does from the start.
     static func readOnly(updates: Bool) -> String {
-        "Reads session files, and which Superset workspace a session is in. Never writes to them. Answering requests, checking plan limits online and showing a session's tab stay off until you turn on their switch; each switch says what it does."
-            + (updates ? " It asks GitHub once a day if there's a new version; that switch starts on." : "")
+        "Reads session files and checks which Superset workspace a session is in. It never writes to those files. Install the plugin runs Claude Code's own command when you press it. Answering requests requires hooks. Checking plan limits online and showing a session's tab stay off until you turn on their switch."
+            + (updates ? " It asks GitHub once an hour if there's a new version, and sends us one anonymous count a day; both switches start on." : "")
     }
     static let updatesTitle = "Check for updates"
-    static let updatesCaption = "Once a day we look on GitHub. Nothing gets installed until you say so."
+    static let updatesCaption = "Once an hour we look on GitHub. Nothing gets installed until you say so."
+    static let dailyCountTitle = "Send a daily count"
+    static let dailyCountCaption = "Once a day: the app version, the macOS version, and whether it's this Mac's first day. No name, no ID, nothing about your sessions. It's how we know anyone's out there. If you tell the panel where you heard about us, or how we're doing, that goes once too."
+    static let heardQuestion = "Quick one from the crew: where did you hear about us?"
+    static let heardThanks = "Thanks. Back to work."
+    static let heardSkip = "Skip"
+    static let ratingQuestion = "One week with the crew. How are we doing?"
+    static let ratingThanks = "Thanks. A few words for our site?"
+    static let ratingWrite = "Write a few words"
+    static let ratingNo = "No thanks"
+    static func starsLabel(_ n: Int) -> String { n == 1 ? "1 star" : "\(n) stars" }
     static let checkNow = "Check now"
     static func updateWaiting(version: String) -> String { "Version \(version) came in." }
     static let updateLook = "Have a look"
@@ -517,11 +733,6 @@ enum Format {
     static let moveMessage = "Out here we can't update ourselves, and the plugin loses track of us when you quit."
     static let moveButton = "Move to Applications"
     static let notNow = "Not now"
-    static let awayHelpOff = "Going away? The session waits for your phone when it finishes."
-    static let awayHelpOn = "Away. Click when you're back."
-    static let awayBandTitle = "Away. Your phone has it."
-    static let awayBandNote = "Touch the Mac when you're back."
-    static let leftOverTitle = "From your phone, not sent:"
     static let pluginLostLine = "Allow and Deny can't find us anymore."
     static let pluginLostFix = "Fix it"
     static let pluginLostNote = "The plugin still points at a copy of us that's gone. Run this once more."
@@ -560,12 +771,27 @@ enum Format {
     /// asks them to run a command it does not run itself, so it owes them what the command
     /// does: nine of thirteen testers stopped at a bare command, and the one who came to check
     /// what the app touches found nothing said. Only what `plugin/` does.
-    static let pluginWhat = "The plugin is inside this app, and the command points Claude Code at it. It adds two hooks to Claude Code: each permission prompt and question is handed to this app, and while you're Away with your phone paired, a finished turn waits here for your next message. All on this Mac only. With the app closed or this switch off, Claude Code asks in the terminal and ends its turns as before."
-    /// The two things to do, in the order they are done, the command between them.
+    static let pluginWhat = "The plugin is inside this app, and installing it points Claude Code at it. It adds hooks to Claude Code: each permission prompt and question is handed to this app, and each new session and sub-agent learns which of us it is. All on this Mac only. With the app closed or this switch off, Claude Code asks in the terminal as before."
+    /// Under the button: what it runs, which can also be pasted by hand. Then the one step left.
+    /// The button since 2026-10-26: nine of thirteen testers stopped at the command alone.
     static let installSteps = (
-        run: "1. Copy this and run it in a terminal: the Terminal app, or wherever you start Claude Code.",
-        restart: "2. Start Claude Code again. Sessions that were already open do not have the plugin."
+        run: "Install runs this command for you. Or copy it and run it in a terminal yourself: the Terminal app, or wherever you start Claude Code.",
+        restart: "Then start Claude Code again. Sessions that were already open do not have the plugin."
     )
+    static let installButton = "Install the plugin"
+    static let installing = "Installing"
+    /// What became of the last press of Install, on the line under the command.
+    static func installResult(_ result: PluginInstall.Result) -> String {
+        switch result {
+        case .installed: return "Installed, and the switch is on."
+        case .noClaude: return "Couldn't find Claude Code's claude command. Copy the command and run it in a terminal."
+        case .failed(let reason): return "Couldn't install: \(reason). Copy the command and run it in a terminal."
+        }
+    }
+    /// Beside the way to the terminal on a card that waits: this one is answered there, the next
+    /// one need not be. To the settings, where the plugin goes in.
+    static let answerHereNextTime = "Answer here next time"
+    static let answerHereNextTimeHelp = "Set up answering from the notch"
     /// Under the command: the one word in it that reads as something else.
     static let marketplaceNote = "In the command, \u{201C}marketplace\u{201D} is Claude Code's word for a list of plugins. Nothing is bought."
     /// The line that unfolds the way out. Not "Remove the plugin": standing there before
@@ -610,13 +836,15 @@ enum Format {
     /// The name of the setting for how long what has stopped stays in the list.
     static let keepTitle = "Keep idle and done listed for"
 
-    static func legendHelp(showing: Bool) -> String {
-        showing ? "Hide what the symbols mean" : legendTitle
-    }
-
-    /// Under the switch that turns answering on. Once it is on, how to install is right below.
-    static func answersCaption(on: Bool) -> String {
-        "Shows permission prompts and questions here, with buttons to answer. You can allow a request here only when the panel can show all of it, such as a short command." + (on ? "" : " Needs a plugin that comes with this app: switch on to read what it does and how to install it.")
+    /// Under the crew-names switch: what it does, that it rides on answering from the notch, and
+    /// that open sessions keep what they were told.
+    static let crewNamesCaption = "Your sessions hand work to Judy, Faye and Felix by name and get it back the same way. Needs Answer from the notch. Starts with the next session you open."
+    /// Under the name-tags switch: what copying does to a tag, and that it needs the crew font and
+    /// a terminal opened since.
+    static let nameTagsCaption = "Claude writes our names as small tags with our faces. Copied out of the terminal, each tag turns into three boxes. Needs Crew in the terminal. Starts with the next terminal you open."
+    /// Under the switch that turns answering on. Until the plugin is in, how to install is right below.
+    static func answersCaption(installed: Bool) -> String {
+        "Shows permission prompts and questions here, with buttons to answer. The terminal still asks too. You can allow a request here only when the panel can show all of it, such as a short command." + (installed ? "" : " Needs a plugin that comes with this app: install it below.")
     }
     static let barMascotCaption = "The mascot on the bar is the agent to look at first."
     /// Past this many sub-agents in the list, each takes one line: at two lines each, a dozen
@@ -625,8 +853,7 @@ enum Format {
 
     static func oneLineRows(liveAgents: Int) -> Bool { liveAgents > compactPast }
     static let shortcutCaption = "Opens the panel from any app. ↑ ↓ move between sessions, return goes to the session's app, ⌘return and ⌘delete answer a request, esc closes. The ? lists every key."
-    static let barCaption = "The number on the bar: red is how many agents need you, white how many are working, grey how many are quiet."
-    static let waitCaption = "Once an agent has waited a minute for you, the longest wait shows in red where the ring is."
+    static let waitCaption = "After a minute of waiting, the longest wait shows in red in the ring's place."
     static let ringCaption = "Outer ring: Claude weekly usage. Inner ring: Codex 5-hour usage, or weekly usage when no 5-hour limit is available. Yellow at 80%. A dashed ring means usage is unknown."
 
     /// The ring on the bar, read out: it has no room for a word of its own.
@@ -653,11 +880,11 @@ enum Format {
     /// Which display the bar is on. Nothing in the app said: someone who works on a second
     /// display all day could not tell whether the bar would be there. It is not: it stays with
     /// the notch while a display with one is on.
-    static let displayCaption = "The bar is on the display with a notch, or on your main display when there is none, unless you pick one under Display in the settings."
+    static let displayCaption = "The bar is on the display with a notch, or your main one, unless you pick another under Display in the settings."
     static let displayChoiceCaption = "Automatic is the display with a notch, or your main one."
-    static let beatCaption = "While an agent waits for you, the bar glows red every few seconds, until you open the panel."
+    static let beatCaption = "While one waits for you, the bar glows red every few seconds until you open the panel."
     static let keepCaption = "How long a session or an agent stays listed after it stops."
-    static let legendCaption = "The person shows the kind of agent."
+    static let legendCaption = "The person shows the kind of agent, its pose how it is doing, and what it holds the tool it is using."
 
     /// What takes the plugin out again. The names are the plugin's and its marketplace's own.
     static let uninstallCommand = "claude plugin uninstall notch-answers@agent-valley && claude plugin marketplace remove agent-valley"
@@ -698,6 +925,37 @@ enum Format {
         return statusLabel(main.status, isMain: true, quietFor: main.quietFor)
     }
 
+    /// The red badge beside "needs you": how long the row has waited, from the first second,
+    /// on the clock a working row keeps. Nil for a row not waiting on the person.
+    static func waited(_ row: AgentRow?) -> String? {
+        guard let row, row.status == .needsYou else { return nil }
+        return elapsed(row.quietFor)
+    }
+
+    /// The island alert's second line: whose work waits, then its last step when it has one.
+    static func alertLine(name: String, step: String) -> String {
+        step.isEmpty ? name : "\(name) · \(step)"
+    }
+
+    /// A wait read out: "4m" is read as four metres.
+    static func waitedAloud(_ seconds: TimeInterval) -> String {
+        func count(_ n: Int, _ unit: String) -> String { "\(n) \(unit)\(n == 1 ? "" : "s")" }
+        let total = Int(seconds)
+        if total < 60 { return "waiting \(count(total, "second"))" }
+        let minutes = total / 60
+        if minutes < 60 { return "waiting \(count(minutes, "minute"))" }
+        let hours = "waiting \(count(minutes / 60, "hour"))"
+        return minutes % 60 == 0 ? hours : "\(hours) \(count(minutes % 60, "minute"))"
+    }
+
+    /// The longest wait on the bar, where the ring stands: whole minutes from the first, so
+    /// nothing at the top of the screen ticks every second, and short enough for the wing.
+    static func barWait(_ seconds: TimeInterval?) -> String? {
+        guard let seconds, seconds >= 60 else { return nil }
+        let minutes = Int(seconds) / 60
+        return minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h"
+    }
+
     /// "1 shell, 2 monitors running": how many of each kind, as Claude Code counts them.
     static func jobsRunning(_ jobs: [BackgroundJob]) -> String {
         func count(_ kind: BackgroundJob.Kind, _ word: String) -> String? {
@@ -727,32 +985,8 @@ enum Format {
 
     /// The tail of a list of jobs that did not fit.
     static func moreJobs(_ count: Int) -> String { "+\(count) more" }
-
-    /// The red badge beside "needs you": how long the row has waited, from the first second,
-    /// on the clock a working row keeps. Nil for a row not waiting on the person.
-    static func waited(_ row: AgentRow?) -> String? {
-        guard let row, row.status == .needsYou else { return nil }
-        return elapsed(row.quietFor)
-    }
-
-    /// A wait read out: "4m" is read as four metres.
-    static func waitedAloud(_ seconds: TimeInterval) -> String {
-        func count(_ n: Int, _ unit: String) -> String { "\(n) \(unit)\(n == 1 ? "" : "s")" }
-        let total = Int(seconds)
-        if total < 60 { return "waiting \(count(total, "second"))" }
-        let minutes = total / 60
-        if minutes < 60 { return "waiting \(count(minutes, "minute"))" }
-        let hours = "waiting \(count(minutes / 60, "hour"))"
-        return minutes % 60 == 0 ? hours : "\(hours) \(count(minutes % 60, "minute"))"
-    }
-
-    /// The longest wait on the bar, where the ring stands: whole minutes from the first, so
-    /// nothing at the top of the screen ticks every second, and short enough for the wing.
-    static func barWait(_ seconds: TimeInterval?) -> String? {
-        guard let seconds, seconds >= 60 else { return nil }
-        let minutes = Int(seconds) / 60
-        return minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h"
-    }
+    /// Not "N done": the book under the lead says that of its finished sub-agents.
+    static func tasksDone(_ count: Int) -> String { count == 1 ? "1 task done" : "\(count) tasks done" }
 
     /// The word shown in place of progress, or nil while the agent is working.
     static func statusLabel(_ status: AgentStatus, isMain: Bool, quietFor: TimeInterval = 0) -> String? {
@@ -783,9 +1017,6 @@ struct PanelView: View {
     let sound: SoundPlayer
     @ObservedObject var usage: UsageLedger
     @ObservedObject var updates: Updates
-    /// Away mode and the phone's messages left over. The defaults are an Away that is never shown.
-    @ObservedObject var away = AwayWatch(desk: StopDesk(), lastInput: { .distantPast })
-    @ObservedObject var desk = StopDesk()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Whether the list has been scrolled to its end, where nothing more waits below.
     @State private var atEnd = false
@@ -798,6 +1029,10 @@ struct PanelView: View {
     @State private var scrollTarget: ScrollTarget?
     /// A key that was pressed to answer and did not count, for the request it was meant for.
     @State private var keyNote: KeyNote?
+    /// An answer to where the person heard about us was just picked: the box says thanks a moment.
+    @State private var heardThanks = false
+    /// A star was just pressed: the rating box asks for a few words, until a button or the panel closes.
+    @State private var ratedStars: Int?
     /// Where each request sits in the list, as last laid out. Outside the view's state on
     /// purpose: it changes on every scrolled frame, and nothing is drawn from it.
     @State private var spans = RequestSpans()
@@ -871,9 +1106,22 @@ struct PanelView: View {
         let motion = Motion(reduced: reduceMotion)
         let open = NotchGeometry.openFrame(screen: state.screenFrame, barHeight: state.barHeight, contentHeight: state.contentHeight).size
         let closed = NotchGeometry.collapsedFrame(screen: state.screenFrame, notchWidth: state.notchWidth, barHeight: state.barHeight).size
-        let island = state.expanded ? open : closed
-        let radius: CGFloat = state.expanded ? 20 : 10
-        let shoulder = state.expanded ? NotchGeometry.openShoulder : NotchGeometry.shoulder
+        // On a Mac with Apple's island: the taller alert pill, shut, and only while someone is
+        // still there to name in it.
+        let alertWait = AgentStore.newestWait(sessions)
+        let alertPill = state.appleIsland.flatMap { apple in
+            state.alerting && !state.expanded && alertWait != nil ? IslandGeometry.alert(screen: state.screenFrame, apple: apple).size : nil
+        }
+        // Floating, the island is round all over and has no shoulders to meet the screen's edge.
+        let floating = state.appleIsland != nil
+        // Open and floating, the card has room over its top row and beside it.
+        let room = state.expanded ? state.appleIsland.map(IslandGeometry.openRoom) ?? 0 : 0
+        let side = floating ? IslandGeometry.openSide : 0
+        let island = state.expanded ? CGSize(width: open.width, height: open.height + room) : alertPill ?? closed
+        let radius: CGFloat = floating ? IslandGeometry.radius(height: island.height, open: state.expanded, alerting: alertPill != nil)
+            : state.expanded ? 20 : 10
+        let shoulder = floating ? 0 : state.expanded ? NotchGeometry.openShoulder : NotchGeometry.shoulder
+        let float = state.appleIsland.map { IslandGeometry.top(screen: state.screenFrame, apple: $0) } ?? 0
         let waiting = AgentStore.barState(sessions).waiting > 0
         let chrome = state.barHeight + NotchGeometry.statusRowHeight
 
@@ -886,14 +1134,14 @@ struct PanelView: View {
                     // The list runs past the panel's edge: fade the last lines and say what is below.
                     let overflowing = state.expanded && !atEnd && NotchGeometry.overflows(screen: state.screenFrame, barHeight: state.barHeight, contentHeight: state.contentHeight)
                     // Of the cards that are drawn: one folded away since leaves its id behind.
-                    let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).cards
+                    let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping).cards
                     let hidden = drawn.filter { below.contains($0.id) }
                     // Every row that waits past the edge, also inside a card that starts above it.
                     let waiting = AgentStore.waitingBelow(drawn, cards: below, rows: belowRows)
                     let quiet = AgentStore.count(.quiet, in: hidden)
                     let answerable = answerableBelow(drawn).count
                     let label = state.showingSettings ? Format.settingsBelow(state.settingsTab)
-                        : state.showingHistory ? Format.historyBelow : Format.below(sessions: hidden.count, quiet: quiet, needsYou: waiting.count, answerable: answerable)
+                        : state.showingHistory || state.showingLibrary ? Format.historyBelow : Format.below(sessions: hidden.count, quiet: quiet, needsYou: waiting.count, answerable: answerable)
                     // One height whatever it says: it used to jump as its words came and went.
                     let height: CGFloat = overflowing ? NotchGeometry.band : 0
                     // First to a request the edge cuts: it takes no click where it is. Else to
@@ -950,7 +1198,7 @@ struct PanelView: View {
                     // Scrolled, the list has gone on above its top edge too, and says so the same way.
                     // Not the settings: their pages stay at the top, and the band would cover them.
                     let scrolled = state.expanded && !atTop && !state.showingSettings
-                    let hidden = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).cards.filter { above.contains($0.id) }
+                    let hidden = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping).cards.filter { above.contains($0.id) }
                     let waiting = AgentStore.count(.needsYou, in: hidden)
                     let label = state.showingPage ? nil : Format.below(sessions: hidden.count, quiet: AgentStore.count(.quiet, in: hidden), needsYou: waiting)
                     let height: CGFloat = scrolled ? NotchGeometry.topBand : 0
@@ -985,7 +1233,7 @@ struct PanelView: View {
                         }
                     }
                 }
-                .padding(.top, chrome)
+                .padding(.top, chrome + room)
                 .allowsHitTesting(state.expanded)
                 // Shut, nothing under the bar is there for a screen reader either. The list
                 // fades out and was gone already. The settings do not fade, and stay in the
@@ -993,7 +1241,11 @@ struct PanelView: View {
                 // by a screen reader with nothing on the screen.
                 .accessibilityHidden(!state.expanded)
             VStack(spacing: 0) {
-                bar(motion, width: open.width)
+                bar(motion, width: open.width - side * 2)
+                    .padding(.horizontal, side)
+                    .padding(.top, room)
+                    // Under the alert pill, which says more.
+                    .modifier(Reveal(shown: alertPill == nil, index: 0, motion: motion, travels: false))
                 // Redrawn twice a minute so the times until reset keep counting down while open.
                 TimelineView(.periodic(from: .now, by: 30)) { timeline in
                     StatusRow(working: AgentStore.count(.working, in: sessions), quiet: AgentStore.count(.quiet, in: sessions),
@@ -1007,6 +1259,13 @@ struct PanelView: View {
                     .frame(width: open.width)
                     .allowsHitTesting(state.expanded)
                     .modifier(Reveal(shown: state.expanded, index: 0, motion: motion, travels: false))
+            }
+            if let apple = state.appleIsland, let wait = alertWait {
+                let pill = IslandGeometry.alert(screen: state.screenFrame, apple: apple).size
+                IslandAlertView(card: wait.card, row: wait.row, gap: apple.width)
+                    .frame(width: pill.width, height: pill.height)
+                    .modifier(Reveal(shown: alertPill != nil, index: 0, motion: motion, travels: false))
+                    .allowsHitTesting(false)
             }
         }
         .frame(width: island.width, height: island.height, alignment: .top)
@@ -1023,13 +1282,16 @@ struct PanelView: View {
                         CubicKeyframe(0, duration: 0.7)
                     }
                 }
-                .opacity(waiting && !state.expanded ? 1 : 0)
+                // Not around a floating island: the alert pill says it there.
+                .opacity(waiting && !state.expanded && !floating ? 1 : 0)
                 // Gone the moment the panel opens, not faded out along with the island's growing.
                 .transaction { $0.animation = nil }
         }
         // Black out to the tips of the shoulders, which lie outside the island's own rectangle.
         .background(Color.black.padding(.horizontal, -shoulder))
-        .clipShape(IslandShape(radius: radius, shoulder: shoulder))
+        .clipShape(IslandShape(radius: radius, shoulder: shoulder, top: floating ? radius : 0))
+        // A floating island sits below the top of its window, which reaches the screen's edge.
+        .padding(.top, float)
         .animation(motion.resize(opening: state.expanded), value: island)
         // The window's size whatever the island's, with the island at its top. The list grows a
         // turn before the window does, and an island taller than its window was centred in it:
@@ -1062,6 +1324,11 @@ struct PanelView: View {
             let at = NotchPanel.handlingClick ? NotchPanel.when(NotchPanel.pressedAt) : Date()
             if answers.goes(clickAt: at) { owner.bringForward() }
         }
+        // Until the plugin is in and the switch on, each card that waits points the way there.
+        .environment(\.setUpAnswers, settings.answers && answers.pluginInstalled ? nil : {
+            state.settingsTab = .claudeCode
+            state.showingSettings = true
+        })
     }
 
     /// What the band says is below, with those who wait in red. The red count swells once per `pulse`.
@@ -1084,24 +1351,54 @@ struct PanelView: View {
 
     /// To whoever waits on the person: the header's red count is where the pointer finds it.
     private func jumpToWaiting() {
-        guard let found = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).firstWaiting else { return }
+        guard let found = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping).firstWaiting else { return }
         let target = ScrollTarget.to(found.row, on: found.card)
         guard state.showingPage else { return scrollTarget = target }
         // From a page the list has to be drawn first: a turn later it has rows to scroll to.
-        state.showingSettings = false
-        state.showingHistory = false
+        state.putPagesAway()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { scrollTarget = target }
     }
 
     /// Tells the sounds what the list holds, and whether the person is at the panel to see it:
     /// by the same rule as the bar's own mark, with whoever waits in view.
     private func listen(_ cards: [SessionCard]) {
-        let drawn = AgentStore.arrange(cards, idle: settings.idleSessions, keeping: answers.settledSessions)
+        let drawn = AgentStore.arrange(cards, idle: settings.idleSessions, keeping: keeping)
         let past = AgentStore.waitingBelow(drawn.cards, cards: below, rows: belowRows)
         sound.listed(cards, loaded: store.loaded, looks: state.looks,
                      looking: state.expanded && WaitWatch.looking(openFor: state.openedAt.map { Date().timeIntervalSince($0) }, pinned: state.pinned,
                                                                   inView: WaitWatch.inView(showingList: !state.showingPage, pastEdge: !past.isEmpty, grouping: settings.grouping, atTop: atTop)))
     }
+
+    /// The new documents in open books in sight now, and still there after `delay` in the same
+    /// opening, are seen: no longer new. Only those of now: a book opened or a document come back
+    /// in the meantime has its own look to wait out.
+    private func lookAtDocuments(after delay: TimeInterval) {
+        guard state.expanded, !state.showingPage, let opened = state.openedAt else { return }
+        let looking = HandBack.awaiting(inOpenBooks())
+        guard !looking.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard state.expanded, !state.showingPage, state.openedAt == opened else { return }
+            store.saw(looking.intersection(HandBack.awaiting(inOpenBooks())), at: Date())
+        }
+    }
+
+    /// The cards in sight whose book is open: their documents can be read.
+    private func inOpenBooks() -> [SessionCard] {
+        inSight().filter(bookOpen)
+    }
+
+    /// The cards the list draws where the person can see them: none wholly past its bottom edge or above its top.
+    /// ponytail: a card that starts above the bottom edge counts whole, though a document in its book may lie past
+    /// it; track document positions as `belowRows` does rows to tell.
+    private func inSight() -> [SessionCard] {
+        AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping, shut: shutProjects).drawn.filter { !below.contains($0.id) && !above.contains($0.id) }
+    }
+
+    /// Sessions whose cards stay unfolded: a settled answer, or a hand-back box drawn in this opening.
+    private var keeping: Set<String> { answers.settledSessions.union(HandBack.holding(sessions, openedAt: state.openedAt)) }
+
+    /// The projects shut by a click on their line, while the list is grouped by project: only then is there a line.
+    private var shutProjects: Set<String> { settings.grouping == .projects ? state.shutProjects : [] }
 
     /// The sessions as the panel counts and draws them: a row with a request waiting needs the person.
     /// In the order the list is in: everything that reads an order reads this one.
@@ -1112,7 +1409,7 @@ struct PanelView: View {
     /// Whether there is more than one session to put in order. One alone is in every order
     /// at once: it gets no tabs and no line over it.
     private var grouped: Bool {
-        let list = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions)
+        let list = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping)
         return list.cards.count + list.folded.count >= 2
     }
 
@@ -1126,7 +1423,8 @@ struct PanelView: View {
         let behind = Array(crowd.dropFirst().prefix(max(0, Int(room / Self.crowdStep))))
         let extra = max(0, crowd.count - 1 - behind.count)
         return ZStack {
-            // Stays beside the notch the whole time: the island grows around it. The mascot and
+            // Stays beside the notch the whole time: the island grows around it. (Around Apple's
+            // island, the open card's room takes it down with the rest of the row.) The mascot and
             // the one number there is room for on one wing, the limit's ring on the other.
             HStack(spacing: 3) {
                 // Flagged whenever any agent may need the person, whoever the mascot itself stands for.
@@ -1156,9 +1454,13 @@ struct PanelView: View {
                                     Mug(size: 18)
                                 }
                                 if !jobs.isEmpty {
-                                    JobScreen(size: 17, still: BackgroundJobs.resting(jobs, now: context.date))
-                                        .accessibilityElement(children: .ignore)
-                                        .accessibilityLabel(Text(verbatim: Format.jobsInBackground(jobs)))
+                                    // The server only when every job is one: a command beside them may be waited on.
+                                    let still = BackgroundJobs.resting(jobs, now: context.date)
+                                    Group {
+                                        if jobs.allSatisfy(\.serves) { JobServer(size: 17, still: still) } else { JobScreen(size: 17, still: still) }
+                                    }
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(Text(verbatim: Format.jobsInBackground(jobs)))
                                 }
                             }
                         }
@@ -1299,6 +1601,12 @@ struct PanelView: View {
                     AccountLimitRingsView(claude: claudeRing, codex: codexRing)
                         .opacity(state.expanded ? 0 : 1)
                         .animation(motion.reveal(index: 0), value: state.expanded)
+                } else if case .payPerUse(let use) = limits.display, let dollars = use.spentToday {
+                    // No limits to fill a ring: what today has cost, dim, as the panel row has it.
+                    Text(verbatim: Format.barSpend(dollars)).foregroundStyle(.white.opacity(0.6)).fixedSize()
+                        .opacity(state.expanded ? 0 : 1)
+                        .animation(motion.reveal(index: 0), value: state.expanded)
+                        .accessibilityLabel(Text(verbatim: "\(Format.spentToday(dollars)) spent today"))
                 }
             }
             // Five points from the left end: with the mascot, a gap of three and a count of two
@@ -1312,10 +1620,6 @@ struct PanelView: View {
                 // Asleep in the quiet hours, so that a silent night is not taken for a switch
                 // that does nothing.
                 let quiet = settings.sounds && sound.quiet(at: Date())
-                // Only where a phone could answer for a session: the buttons below it are always there.
-                if away.buttonShown {
-                    AwayPill(on: away.mode.on) { away.toggleFromPanel() }
-                }
                 Button { settings.sounds.toggle() } label: {
                     Image(systemName: Format.soundSymbol(on: settings.sounds, quiet: quiet)).font(.system(size: 11))
                         .frame(width: 26, height: 26).contentShape(Rectangle()).hoverFill()
@@ -1336,8 +1640,11 @@ struct PanelView: View {
                 .help(Format.pinHelp(pinned: state.pinned))
                 .accessibilityLabel(Text(verbatim: "Keep the panel open"))
                 .accessibilityValue(Text(verbatim: state.pinned ? "On" : "Off"))
-                // History, beside the other pages. The token line at the end of the list opens it
-                // too, but it reads as numbers rather than a button, and a long list scrolls it away.
+                // The switches above, the pages from here: History, the Library, the settings.
+                // History first of them: it is there only with Token use on, and when it goes the
+                // Library and the gear stay where the hand knows them. The token line at the end of
+                // the list opens it too, but it reads as numbers rather than a button, and a long
+                // list scrolls it away.
                 if settings.tokenUse {
                     Button { state.toggleHistory() } label: {
                         Image(systemName: "chart.bar.xaxis").font(.system(size: 11))
@@ -1348,16 +1655,15 @@ struct PanelView: View {
                     .help(Format.historyHelp(showing: state.showingHistory))
                     .accessibilityLabel(Text(verbatim: Format.historyHelp(showing: state.showingHistory)))
                 }
-                // What the marks mean, beside the list they are on: the settings page that also
-                // holds it takes the list's place.
-                Button { state.toggleLegend() } label: {
-                    Image(systemName: "questionmark").font(.system(size: 11, weight: .semibold))
+                // The Library, always: its books are kept whatever the Token use switch says.
+                Button { state.toggleLibrary() } label: {
+                    Image(systemName: "books.vertical").font(.system(size: 11))
                         .frame(width: 26, height: 26).contentShape(Rectangle()).hoverFill()
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.white.opacity(state.showingLegend && !state.showingSettings ? 1 : 0.6))
-                .help(Format.legendHelp(showing: state.showingLegend && !state.showingSettings))
-                .accessibilityLabel(Text(verbatim: Format.legendHelp(showing: state.showingLegend && !state.showingSettings)))
+                .foregroundStyle(.white.opacity(state.showingLibrary ? 1 : 0.6))
+                .help(Format.libraryHelp(showing: state.showingLibrary))
+                .accessibilityLabel(Text(verbatim: Format.libraryHelp(showing: state.showingLibrary)))
                 Button { state.showingSettings.toggle() } label: {
                     Image(systemName: "gearshape").frame(width: 26, height: 26)
                         .overlay(alignment: .topTrailing) { if updates.waiting != nil { UpdateDot().padding(4) } }
@@ -1391,8 +1697,27 @@ struct PanelView: View {
             guard state.expanded, !fresh.isEmpty else { return }
             // A turn later: the card has to be laid out before it is known to lie below the edge.
             DispatchQueue.main.async {
-                let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).cards
+                let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping).cards
                 if answerableBelow(drawn).contains(where: { fresh.contains($0.id) }) { bandBeats += 1 }
+            }
+        }
+        // A look: what the open panel draws has been seen. Folded, put-away and paged-over cards have
+        // not, nor cards past the list's bottom edge or scrolled above its top.
+        .onChange(of: state.looks) { lookAtDocuments(after: HandBack.lookLonger) }
+        // A book just opened is a look at what it holds, as long a one.
+        .onChange(of: state.doneShown) { lookAtDocuments(after: EntryWatch.look + HandBack.lookLonger) }
+        .onChange(of: HandBack.awaiting(sessions)) { old, new in
+            let opened = state.openedAt
+            // A look long enough for a hand-back, in the opening it came back in. The card has to
+            // be laid out by then too, before it is known to lie past an edge.
+            DispatchQueue.main.asyncAfter(deadline: .now() + EntryWatch.look + HandBack.lookLonger) {
+                guard state.openedAt == opened else { return }
+                // Past an edge is left to `inSight`, card by card: no edge stops the whole look.
+                let looking = state.expanded && state.openedAt != nil && WaitWatch.looking(
+                    openFor: state.openedAt.map { Date().timeIntervalSince($0) }, pinned: state.pinned,
+                    inView: WaitWatch.inView(showingList: !state.showingPage, pastEdge: false, grouping: settings.grouping, atTop: atTop))
+                let mark = HandBack.toMark(old: old, new: new, lookingNow: looking).intersection(HandBack.awaiting(inOpenBooks()))
+                if !mark.isEmpty { store.saw(mark, at: Date()) }
             }
         }
         .onChange(of: AgentStore.waiting(sessions)) { old, new in
@@ -1404,13 +1729,15 @@ struct PanelView: View {
                 let count = AgentStore.barState(sessions).waiting
                 guard count > 0 else { return }
                 arrivals += 1
+                // The window shows the island's alert, where there is an island.
+                state.alerts += 1
                 arrived = Date()
                 // And said, for someone who cannot see the bar: the app's own words alone.
                 NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                                      userInfo: [.announcement: Format.needsYou(count), .priority: NSAccessibilityPriorityLevel.high.rawValue])
                 // Open under the pointer right now, it is seen as it happens. Pinned open, the
                 // person may be anywhere.
-                let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions)
+                let drawn = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping)
                 let past = AgentStore.waitingBelow(drawn.cards, cards: below, rows: belowRows)
                 watch.arrived(looks: state.looks, lookingNow: state.expanded
                     && WaitWatch.looking(openFor: state.openedAt.map { Date().timeIntervalSince($0) }, pinned: state.pinned,
@@ -1453,6 +1780,24 @@ struct PanelView: View {
         .onChange(of: settings.soundStyle) { _, _ in
             if settings.sounds { sound.sample(sessions) }
         }
+        // A new volume: a line at it, so the person hears how loud that is.
+        .onChange(of: settings.soundVolume) { _, _ in
+            if settings.sounds { sound.sample(sessions) }
+        }
+    }
+
+    /// Read all or Show less. The list is led to an opened box a turn later, once the box and the
+    /// mark under it are laid out: led at once, it moved by the box's closed height or not at all.
+    private func toggleReading(_ id: String) {
+        guard let target = ScrollTarget.reading(id, in: &state.readingAll) else { return }
+        DispatchQueue.main.async { scrollTarget = target }
+    }
+
+    /// Puts a session away until it moves again. Its unread hand-backs count as read, so they
+    /// do not hold it for a day: they stay in the library.
+    private func hideSession(_ card: SessionCard) {
+        state.hidden[card.id] = card.movedAt ?? Date()
+        store.saw(Set(card.agents.filter(\.awaitsLook).map(\.id)), at: Date())
     }
 
     /// Sessions, or the settings in their place. Either way its height sizes the island.
@@ -1476,6 +1821,9 @@ struct PanelView: View {
                         case .row(let id): reader.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.3))
                         // A third of the way down: the request whole, with its row still above it.
                         case .request(let id): reader.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.3))
+                        // The least it takes to show the box whole and clear of the bottom band,
+                        // or nothing when it already is.
+                        case .readAll(let id): reader.scrollTo(ScrollTarget.readAllEnd(id))
                         case .end: reader.scrollTo(ScrollTarget.endID, anchor: .bottom)
                         }
                     }
@@ -1488,7 +1836,7 @@ struct PanelView: View {
                     guard let id else { return }
                     // On the first session the list stays at its very top: the line about the
                     // keys stands above that card, and must not be scrolled out by it.
-                    let walked = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).walked(idleExpanded: state.idleExpanded)
+                    let walked = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping, shut: shutProjects).walked(idleExpanded: state.idleExpanded)
                     scrollTarget = id == walked.first?.id ? .top : .selection(id)
                     // And said, for someone who cannot see the ring arrive.
                     if let card = walked.first(where: { $0.id == id }) {
@@ -1496,11 +1844,7 @@ struct PanelView: View {
                                              userInfo: [.announcement: Format.chosen(card), .priority: NSAccessibilityPriorityLevel.high.rawValue])
                     }
                 }
-                // The legend stands at the head of the list, and each page starts from its top:
-                // the list and the settings share one scroll.
-                .onChange(of: state.showingLegend) { _, shown in
-                    if shown { scrollTarget = .top }
-                }
+                // Each page starts from its top: the list and the settings share one scroll.
                 .onChange(of: state.showingSettings) { _, _ in
                     scrollTarget = .top
                 }
@@ -1509,6 +1853,13 @@ struct PanelView: View {
                     scrollTarget = .top
                 }
                 .onChange(of: state.historyPick.project) { _, _ in
+                    scrollTarget = .top
+                }
+                // The Library as History, and a shelf of it.
+                .onChange(of: state.showingLibrary) { _, _ in
+                    scrollTarget = .top
+                }
+                .onChange(of: state.libraryShelf) { _, _ in
                     scrollTarget = .top
                 }
                 .onChange(of: state.settingsTab) { _, _ in
@@ -1522,7 +1873,7 @@ struct PanelView: View {
                 .onChange(of: state.opens) { _, _ in
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                         guard state.expanded, !state.showingPage, !state.keyboard else { return }
-                        let found = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions).firstWaiting
+                        let found = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping).firstWaiting
                         let waiting = found.flatMap { found in
                             AgentStore.waitingBelow([found.card], cards: below, rows: belowRows).contains { $0.id == found.row.id } ? ScrollTarget.to(found.row, on: found.card) : nil
                         }
@@ -1532,6 +1883,7 @@ struct PanelView: View {
                 // Shut, the list goes back to its top, so that every opening starts from the
                 // same place. Not a page: a pointer that strayed finds it as it was.
                 .onChange(of: state.expanded) { _, open in
+                    if !open { ratedStars = nil }
                     guard !open, !state.showingPage else { return }
                     // Once it has stayed shut, as above.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -1561,9 +1913,11 @@ struct PanelView: View {
                     if state.showingSettings {
                         SettingsView(settings: settings, answers: answers, limits: limits, codexLimits: codexLimits, updates: updates,
                                      shortcutNote: state.shortcutTaken ? Format.shortcutTaken : nil, displays: state.displays,
-                                     tab: $state.settingsTab) { state.showingSettings = false }
+                                     tab: $state.settingsTab, legendTab: $state.legendTab) { state.showingSettings = false }
                     } else if state.showingHistory {
                         HistoryPage(ledger: usage, pick: $state.historyPick) { state.showingHistory = false }
+                    } else if state.showingLibrary {
+                        LibraryPage(store: store, state: state)
                     } else {
                         sessions(motion, viewport: viewport)
                     }
@@ -1585,7 +1939,7 @@ struct PanelView: View {
     }
 
     private func sessions(_ motion: Motion, viewport: CGFloat) -> some View {
-        let list = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: answers.settledSessions)
+        let list = AgentStore.arrange(sessions, idle: settings.idleSessions, keeping: keeping, shut: shutProjects)
         let looks = AgentStore.looks(sessions)
         let putAway = AgentStore.putAway(answers.overlay(store.sessions), hidden: state.hidden)
         // Past eight sub-agents each takes one line.
@@ -1596,27 +1950,49 @@ struct PanelView: View {
         let headers: [String: String] = !grouped ? [:] : byProject
             ? AgentStore.projectHeaders(of: list.cards).mapValues(Format.projectHeader)
             : AgentStore.headers(of: list.cards, by: settings.grouping).mapValues(Format.groupHeader)
+        // The question of where the person heard about us, over the list until it is answered.
+        let asking = HeardFrom.asks(release: updates.isAvailable, counting: settings.dailyCount, answer: settings.heardFrom,
+                                  skippedAt: settings.heardSkippedAt, now: Date()) || heardThanks
+        let rating = AppRating.asks(release: updates.isAvailable, counting: settings.dailyCount, heardDone: settings.heardFrom != nil,
+                                    clockAt: settings.ratingClockAt, rating: settings.rating, skippedAt: settings.ratingSkippedAt,
+                                    now: Date()) || ratedStars != nil
         // The lines under the list, which take room from it.
         let under = ListFit.under(idle: !list.folded.isEmpty, hidden: putAway.count, plain: [
             settings.tokenUse && usage.summary.map { !$0.isEmpty } ?? false, answers.pluginLost, updates.oldCopyLeft, updates.waiting != nil,
             // The line about the keys sits over the list, not under it, but takes as much room.
             state.keyboard,
-        ].filter { $0 }.count)
+        ].filter { $0 }.count + (asking ? HeardBox.lines : 0) + (rating ? RatingBox.lines : 0))
         // Sessions drawn as one line, so the list fits the panel without a scroll.
         let folded = foldedRows(list, headers: headers, oneLineAgents: compact, under: under)
+        let showsDone = bookOpen
         let crew = CrewTree.snapshot(list.cards)
-        let leftOut = folded.union(below).union(above)
+        let leftOut = folded.union(below).union(above).union(list.shut)
         // A change in this very frame is already a packet on its way, before `.onChange` below
         // keeps it: the new row is hidden from its first frame, and the finished one held.
         let fresh = CrewTree.pulses(old: seen, new: crew, open: state.expanded, reduced: motion.reduced, leftOut: leftOut)
         return VStack(alignment: .leading, spacing: 10) {
-            if away.mode.on {
-                AwayBand().modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
+            if asking {
+                HeardBox(thanked: heardThanks, pick: { choice in
+                    settings.heardFrom = choice
+                    // A moment to say thanks, then the box goes for good.
+                    heardThanks = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { heardThanks = false }
+                }, skip: {
+                    if settings.heardSkippedAt == nil { settings.heardSkippedAt = Date() } else { settings.heardFrom = HeardFrom.skipped }
+                })
+                .modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
             }
-            // Phone messages that did not go, whether or not the button shows.
-            ForEach(desk.leftOver) { item in
-                LeftOverRow(item: item) { desk.dismiss(item.id) }
-                    .modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
+            if rating {
+                RatingBox(stars: ratedStars, pick: { stars in
+                    settings.rating = stars
+                    ratedStars = stars
+                }, write: {
+                    if let stars = ratedStars { NSWorkspace.shared.open(AppRating.reviewURL(stars: stars)) }
+                    ratedStars = nil
+                }, decline: { ratedStars = nil }, skip: {
+                    if settings.ratingSkippedAt == nil { settings.ratingSkippedAt = Date() } else { settings.rating = AppRating.skipped }
+                })
+                .modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
             }
             if state.introducing {
                 notice(Format.intro(shortcut: settings.shortcut && !state.shortcutTaken ? settings.shortcutKey : nil), motion, dim: false, lines: 6)
@@ -1644,14 +2020,6 @@ struct PanelView: View {
                 .buttonStyle(.plain)
                 .modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
             }
-            if state.showingLegend {
-                // Beside the list it explains.
-                Legend(tab: $state.legendTab) { state.showingLegend = false }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                    .modifier(Reveal(shown: state.expanded, index: 0, motion: motion))
-            }
             if state.keyboard {
                 // Said while the keys work, and only then: what they do, and so what they do not.
                 // One line whatever it says, so the cards under it do not move as the ring does.
@@ -1670,11 +2038,37 @@ struct PanelView: View {
             }
             // With a hide button on any card, every card keeps its place for one: the columns
             // beside it then stand in line down the list.
-            let anyHide = list.cards.contains { card in card.canHide && !answers.pending.contains { $0.ask.session == AnswerStore.sessionID(of: card) } }
+            let anyHide = (list.drawn + (state.idleExpanded ? list.folded : [])).contains { card in
+                card.canHide && !answers.pending.contains { $0.ask.session == AnswerStore.sessionID(of: card) }
+            }
             ForEach(Array(list.cards.enumerated()), id: \.element.id) { index, card in
                 if let header = headers[card.id] {
                     // What the cards under it have in common, in the app's own word for it.
-                    Text(verbatim: header).foregroundStyle(.white.opacity(0.6))
+                    Group {
+                        if byProject {
+                            // A click shuts the project's cards away, and opens them again.
+                            let open = !state.shutProjects.contains(card.projectKey)
+                            Button { state.shutProjects.formSymmetricDifference([card.projectKey]) } label: {
+                                HStack(spacing: 6) {
+                                    FoldMark(open: open)
+                                    Text(verbatim: header)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                                .hoverFill()
+                                .padding(.horizontal, -6)
+                                .padding(.vertical, -2)
+                            }
+                            .buttonStyle(.plain)
+                            .help(open ? "Hide this project's sessions" : "Show this project's sessions")
+                            .accessibilityValue(Text(verbatim: open ? "Shown" : "Hidden"))
+                        } else {
+                            Text(verbatim: header)
+                        }
+                    }
+                        .foregroundStyle(.white.opacity(0.6))
                         // Where the list goes to for the card under it: the line comes into
                         // view with its card, and is not left under the band at the top.
                         .overlay(alignment: .top) { Self.mark(above: card.id) }
@@ -1684,7 +2078,8 @@ struct PanelView: View {
                         .transition(.opacity)
                 }
                 let asked = answers.pending.contains { $0.ask.session == AnswerStore.sessionID(of: card) }
-                let hide: (() -> Void)? = card.canHide && !asked ? { state.hidden[card.id] = card.movedAt ?? Date() } : nil
+                let hide: (() -> Void)? = card.canHide && !asked ? { hideSession(card) } : nil
+                if !list.shut.contains(card.id) {
                 Group {
                     if folded.contains(card.id) {
                         CompactSessionRow(card: card, motion: motion, look: looks[card.main?.id ?? ""] ?? LeadLook(), hide: hide, reserveHide: anyHide)
@@ -1709,8 +2104,10 @@ struct PanelView: View {
                             // Whether each sub-agent's row starts past the bottom edge, for the band.
                             viewport: viewport, rowBelow: { row, below in
                                 if below { belowRows.insert(row) } else { belowRows.remove(row) }
-                            }, reserveHide: anyHide, showingDone: state.doneExpanded.contains(card.id),
-                            toggleDone: { state.doneExpanded.formSymmetricDifference([card.id]) },
+                            }, reserveHide: anyHide, showingDone: showsDone(card),
+                            toggleDone: { state.doneShown[card.id] = !showsDone(card) },
+                            askedOpen: state.askedOpen, toggleAsked: { state.askedOpen.formSymmetricDifference([$0]) },
+                            reading: state.readingAll, toggleReading: { toggleReading($0) },
                             pulses: (pulses + fresh).filter { $0.card == card.id })
                     }
                 }
@@ -1739,6 +2136,7 @@ struct PanelView: View {
                     .padding(.top, index > 0 && headers[card.id] == nil && folded.contains(card.id) && folded.contains(list.cards[index - 1].id) ? -6 : 0)
                     .modifier(Reveal(shown: state.expanded, index: index, motion: motion))
                     .transition(.opacity)
+                }
             }
             if !list.folded.isEmpty {
                 IdleRow(sessions: list.folded, expanded: state.idleExpanded) { state.idleExpanded.toggle() }
@@ -1749,9 +2147,12 @@ struct PanelView: View {
                         // line each while the list above has folded any.
                         Group {
                             if folded.isEmpty {
-                                SessionCardView(card: card, motion: motion, look: looks[card.main?.id ?? ""] ?? LeadLook(), showsApp: list.showsApps, compact: compact)
+                                SessionCardView(card: card, motion: motion, look: looks[card.main?.id ?? ""] ?? LeadLook(), showsApp: list.showsApps,
+                                                hide: card.canHide ? { hideSession(card) } : nil, compact: compact, reserveHide: anyHide, showingDone: showsDone(card), toggleDone: { state.doneShown[card.id] = !showsDone(card) },
+                                                askedOpen: state.askedOpen, toggleAsked: { state.askedOpen.formSymmetricDifference([$0]) },
+                                                reading: state.readingAll, toggleReading: { toggleReading($0) })
                             } else {
-                                CompactSessionRow(card: card, motion: motion, look: looks[card.main?.id ?? ""] ?? LeadLook(), reserveHide: anyHide)
+                                CompactSessionRow(card: card, motion: motion, look: looks[card.main?.id ?? ""] ?? LeadLook(), hide: card.canHide ? { hideSession(card) } : nil, reserveHide: anyHide)
                             }
                         }
                             .overlay { ring(on: card) }
@@ -1797,7 +2198,7 @@ struct PanelView: View {
         .padding(12)
         // Also as a card grows or closes up with its agents: what is under it moves with it, in
         // step, rather than jumping to where it ends up.
-        .animation(motion.list, value: list.cards.map(\.id) + ["|"] + list.folded.map(\.id) + [state.idleExpanded ? "open" : "shut"] + headers.keys.sorted()
+        .animation(motion.list, value: list.cards.map(\.id) + ["|"] + list.folded.map(\.id) + ["|"] + list.shut.sorted() + [state.idleExpanded ? "open" : "shut"] + headers.keys.sorted()
             + list.cards.flatMap { card in card.agents.map { card.id + "/" + $0.id + ($0.status == .done ? " done" : "") } }
             + (pulses + fresh).filter { $0.up && !$0.arrived }.map { $0.card + "/" + $0.agent + " up" })
         // h and d, from the keys, on the session they are on.
@@ -1810,7 +2211,7 @@ struct PanelView: View {
                 for card in putAway { state.hidden[card.id] = nil }
                 return
             }
-            guard keyed.acts(on: state.selected, keyboard: state.keyboard), let card = list.cards.first(where: { $0.id == keyed.card }) else { return }
+            guard keyed.acts(on: state.selected, keyboard: state.keyboard), let card = list.drawn.first(where: { $0.id == keyed.card }) else { return }
             switch keyed.command {
             case .allow, .deny, .option:
                 let outcome = answers.answer(byKey: keyed.command, at: keyed.at, in: card, whole: { id in
@@ -1826,14 +2227,14 @@ struct PanelView: View {
             case .hide:
                 guard card.canHide, !answers.pending.contains(where: { $0.ask.session == AnswerStore.sessionID(of: card) }) else { return }
                 // The ring goes on to the next session, or back to the one before the last.
-                let ids = list.cards.map(\.id)
+                let ids = list.drawn.map(\.id)
                 let index = ids.firstIndex(of: card.id) ?? 0
                 state.selected = index + 1 < ids.count ? ids[index + 1] : index > 0 ? ids[index - 1] : nil
-                state.hidden[card.id] = card.movedAt ?? Date()
+                hideSession(card)
             case .done:
                 // A folded row shows no sub-agents to unfold.
                 guard !folded.contains(card.id), !card.doneAgents().isEmpty else { return }
-                state.doneExpanded.formSymmetricDifference([card.id])
+                state.doneShown[card.id] = !showsDone(card)
                 answers.noteLayoutChange()
             default:
                 break
@@ -1875,8 +2276,8 @@ struct PanelView: View {
         .onChange(of: state.keyboard) { _, _ in
             answers.noteLayoutChange()
         }
-        // So do the first-launch words, the legend and the line about a shortcut that will not work.
-        .onChange(of: [state.introducing, state.showingLegend, settings.shortcut && state.shortcutTaken]) { _, _ in
+        // So do the first-launch words and the line about a shortcut that will not work.
+        .onChange(of: [state.introducing, settings.shortcut && state.shortcutTaken]) { _, _ in
             answers.noteLayoutChange()
         }
         // The pages of the legend are not one height: turning one moves every card under it.
@@ -1893,24 +2294,38 @@ struct PanelView: View {
         // Less the list's padding and the lines under it.
         let quotaHeight = CGFloat(contentLimitsProviders.count) * NotchGeometry.statusRowHeight
         let room = NotchGeometry.listRoom(screen: state.screenFrame, barHeight: state.barHeight) - ListFit.padding - under - quotaHeight
+        // Once a pass: worked out per card, it read every card for each.
+        let keeping = self.keeping
         let entries = list.cards.map { card in
+            // Shut away, only its project's line is left of it.
+            if list.shut.contains(card.id) {
+                let line: CGFloat = headers[card.id] != nil ? ListFit.header : 0
+                return ListFit.Entry(id: card.id, full: line, row: line, keepsFull: true, quiet: false, header: headers[card.id] != nil)
+            }
             let session = AnswerStore.sessionID(of: card)
+            let open = bookOpen(card)
             return ListFit.Entry(
                 id: card.id,
                 full: ListFit.fullHeight(card, header: headers[card.id] != nil,
                                          requests: { answers.requests(forRow: $0, in: card).map { ListFit.requestHeight($0.ask.kind, hidden: $0.hidden) } },
                                          settled: { answers.settled(forRow: $0, in: card).count }, hintRow: list.hintRow,
-                                         showingDone: state.doneExpanded.contains(card.id), oneLineAgents: oneLineAgents),
+                                         showingDone: open, oneLineAgents: oneLineAgents,
+                                         asked: state.askedOpen, boxes: HandBack.boxes(card, open: open), reading: state.readingAll),
                 row: ListFit.rowHeight(header: headers[card.id] != nil),
-                // Asks something of the person, or has just been answered and shows how, or the
-                // person has just opened its done agents.
-                keepsFull: card.group == .needsYou || answers.pending.contains { $0.ask.session == session } || answers.settledSessions.contains(session)
-                    || state.doneExpanded.contains(card.id),
+                // Asks something of the person, or has just been answered and shows how, or has a
+                // new document or one seen in this opening, or the person has opened its book.
+                keepsFull: card.group == .needsYou || answers.pending.contains { $0.ask.session == session } || keeping.contains(session)
+                    || open || card.liveAgents().contains { state.askedOpen.contains($0.id) },
                 quiet: card.group == .quiet || card.group == .idle,
                 header: headers[card.id] != nil,
                 crew: !card.liveAgents().isEmpty)
         }
         return ListFit.compact(entries, room: room)
+    }
+
+    /// Whether a card's book is open: shut until the person opens it, and as they last left it.
+    private func bookOpen(_ card: SessionCard) -> Bool {
+        state.doneShown[card.id] ?? false
     }
 
     /// Where the arrow keys are. A ring and no more: it moves nothing. To a screen reader it is
@@ -1960,12 +2375,27 @@ enum ScrollTarget: Equatable {
     /// A sub-agent's row.
     case row(String)
     case request(UUID)
+    /// A hand-back box opened to read whole.
+    case readAll(String)
     case top
     case end
     /// The shortcut's row in the settings.
     case shortcut
 
     static let shortcutID = "agent-valley.shortcut"
+
+    /// Read all or Show less on the box of `id`. Read all opens downward, often past the list's
+    /// edge, so the list is led to it. Show less leaves the list where it is.
+    static func reading(_ id: String, in reading: inout Set<String>) -> ScrollTarget? {
+        if reading.remove(id) != nil { return nil }
+        reading.insert(id)
+        return .readAll(id)
+    }
+
+    /// The id of the mark under a box opened to read whole: a band's height of room below it.
+    static func readAllEnd(_ row: String) -> String {
+        "agent-valley.read-all." + row
+    }
 
     /// The id of the mark at the very top of the list's content.
     static let topID = "agent-valley.top"
@@ -2038,20 +2468,27 @@ private struct Arrival {
 struct IslandShape: Shape {
     var radius: CGFloat
     var shoulder: CGFloat
+    /// Radius of the two top corners when the island floats. Meant for `shoulder == 0`.
+    var top: CGFloat = 0
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(radius, shoulder) }
-        set { (radius, shoulder) = (newValue.first, newValue.second) }
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(radius, AnimatablePair(shoulder, top)) }
+        set { (radius, shoulder, top) = (newValue.first, newValue.second.first, newValue.second.second) }
     }
 
     func path(in rect: CGRect) -> Path {
+        // A floating island is round all over, in the continuous curve of Apple's own.
+        if top > 0 { return Path(roundedRect: rect, cornerRadius: min(top, rect.height / 2, rect.width / 2), style: .continuous) }
+        let corner = shoulder
+        let left = rect.minX - shoulder
+        let right = rect.maxX + shoulder
         var path = Path()
-        path.move(to: CGPoint(x: rect.minX - shoulder, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX + shoulder, y: rect.minY))
-        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.maxY), radius: shoulder)
+        path.move(to: CGPoint(x: left, y: rect.minY))
+        path.addLine(to: CGPoint(x: right, y: rect.minY))
+        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.maxY), radius: corner)
         path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY), radius: radius)
         path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.minY), radius: radius)
-        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX - shoulder, y: rect.minY), radius: shoulder)
+        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: left, y: rect.minY), radius: corner)
         path.closeSubpath()
         return path
     }
@@ -2255,65 +2692,90 @@ struct UsageBars: View {
     }
 }
 
-/// Away in the top bar: a grey outline when off, Away's yellow when on.
-struct AwayPill: View {
-    let on: Bool
-    let toggle: () -> Void
+/// Where the person heard about us: the owner's answers, one tap each, and Skip. Over the list,
+/// in a box, until it is answered.
+struct HeardBox: View {
+    /// About as tall as this many of the lines under the list: the question and two rows of answers.
+    static let lines = 4
+    let thanked: Bool
+    let pick: (String) -> Void
+    let skip: () -> Void
 
     var body: some View {
-        Button(action: toggle) {
-            Text(verbatim: "Away").font(.system(size: 11, weight: .semibold))
-                .padding(.horizontal, 8)
-                .frame(height: 22)
-                .foregroundStyle(on ? Color.black : .white.opacity(0.6))
-                .background(Capsule().fill(on ? Color(red: 1, green: 0.839, blue: 0.039) : .clear))
-                .overlay(Capsule().strokeBorder(.white.opacity(on ? 0 : 0.35), lineWidth: 1))
-                .frame(height: 26).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(on ? Format.awayHelpOn : Format.awayHelpOff)
-        .accessibilityLabel(Text(verbatim: "Away"))
-        .accessibilityValue(Text(verbatim: on ? "On" : "Off"))
-    }
-}
-
-/// Said under the summary line while Away is on.
-struct AwayBand: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: Format.awayBandTitle).bold()
-            Text(verbatim: Format.awayBandNote)
-        }
-        .foregroundStyle(.black)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(Color(red: 1, green: 0.839, blue: 0.039), in: RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// A phone message that did not reach its session: kept to copy, then dismissed. Plain text, never Markdown.
-struct LeftOverRow: View {
-    let item: LeftOver
-    let dismiss: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: Format.leftOverTitle).foregroundStyle(.white.opacity(0.6))
-            Text(verbatim: item.text).lineLimit(4).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Button("Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(item.text, forType: .string)
+        VStack(alignment: .leading, spacing: 6) {
+            if thanked {
+                Text(verbatim: Format.heardThanks).foregroundStyle(.white.opacity(0.6))
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(verbatim: Format.heardQuestion).foregroundStyle(.white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(Format.heardSkip, action: skip)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white.opacity(0.6))
                 }
-                Button("Dismiss", action: dismiss)
-                Spacer(minLength: 0)
+                ForEach(HeardFrom.rows, id: \.self) { row in
+                    HStack(spacing: 6) {
+                        ForEach(row, id: \.self) { choice in
+                            Button { pick(choice) } label: { Text(verbatim: choice).panelButton() }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.white.opacity(0.6))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// How we are doing, in five stars, a week after the heard box. A star sends it; the box then
+/// asks for a few words on the site.
+struct RatingBox: View {
+    /// The question and the row of stars.
+    static let lines = 2
+    /// Set once a star was pressed: the box asks for words instead.
+    let stars: Int?
+    let pick: (Int) -> Void
+    let write: () -> Void
+    let decline: () -> Void
+    let skip: () -> Void
+    @State private var hover = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if stars != nil {
+                Text(verbatim: Format.ratingThanks).foregroundStyle(.white.opacity(0.6))
+                HStack(spacing: 6) {
+                    Button(action: write) { Text(verbatim: Format.ratingWrite).panelButton() }.buttonStyle(.plain)
+                    Button(action: decline) { Text(verbatim: Format.ratingNo).panelButton() }.buttonStyle(.plain)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(verbatim: Format.ratingQuestion).foregroundStyle(.white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(Format.heardSkip, action: skip)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                HStack(spacing: 4) {
+                    ForEach(1...5, id: \.self) { n in
+                        Button { pick(n) } label: {
+                            Image(systemName: n <= hover ? "star.fill" : "star").font(.system(size: 15))
+                                .foregroundStyle(n <= hover ? Color(red: 1, green: 0.839, blue: 0.039) : .white.opacity(0.6))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { inside in hover = inside ? n : (hover == n ? 0 : hover) }
+                        .accessibilityLabel(Text(verbatim: Format.starsLabel(n)))
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10).padding(.vertical, 8)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .contain)
     }
@@ -2469,6 +2931,15 @@ extension EnvironmentValues {
         get { self[GoToKey.self] }
         set { self[GoToKey.self] = newValue }
     }
+    /// To the page where the plugin goes in, while requests cannot be answered here. Nil once they can.
+    var setUpAnswers: (() -> Void)? {
+        get { self[SetUpAnswersKey.self] }
+        set { self[SetUpAnswersKey.self] = newValue }
+    }
+}
+
+private struct SetUpAnswersKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
 }
 
 /// The app a session runs in, by its icon and its name. A click goes there, as a click on the
@@ -2581,6 +3052,12 @@ struct SessionCardView: View {
     /// Whether the finished subagents are listed, and what a click on their line does.
     var showingDone = false
     var toggleDone: () -> Void = {}
+    /// The sub-agents whose Asked box is open, and how a click on one's triangle opens or shuts it.
+    var askedOpen: Set<String> = []
+    var toggleAsked: (String) -> Void = { _ in }
+    /// The finished sub-agents whose document shows all of it, and how a click opens or closes one.
+    var reading: Set<String> = []
+    var toggleReading: (String) -> Void = { _ in }
     /// The packets running along this card's branches.
     var pulses: [CrewPulse] = []
     @Environment(\.goTo) private var goTo
@@ -2602,7 +3079,7 @@ struct SessionCardView: View {
                 // vanish, the same as when the terminal won.
                 HStack(spacing: 6) {
                     // An answer that never arrived is the one outcome that asks for something: bright.
-                    Text(verbatim: Format.settled(item.outcome)).foregroundStyle(.white.opacity(item.outcome == .notTaken ? 1 : 0.8))
+                    Text(verbatim: Format.settled(item.outcome, tool: item.tool)).foregroundStyle(.white.opacity(item.outcome == .notTaken ? 1 : 0.8))
                     // The request's own text, as bright as its values were: not the app's words.
                     if let detail = Format.settledDetail(item.outcome, tool: item.tool) { Text(verbatim: detail) }
                 }
@@ -2705,8 +3182,13 @@ struct SessionCardView: View {
         let flash = pulses.contains { $0.up && $0.arrived }
         let live = card.liveAgents(holding: holding)
         let finished = card.doneAgents(holding: holding)
+        // Under the book: the hand-back boxes, then the rest a line each while its lines show.
+        let boxIDs = HandBack.boxes(card, open: showingDone)
+        let boxes = boxIDs.compactMap { id in finished.first { $0.id == id } }
+        let lines = showingDone ? finished.filter { !boxIDs.contains($0.id) } : []
         // The rows a line runs to from the lead, top to bottom, and the ones that wait on the person.
-        let branches = live.map(\.id) + (finished.isEmpty ? [] : ["done"]) + (showingDone ? finished.map(\.id) : [])
+        // The finished ones hang off the book, not the lead: they are what it holds.
+        let branches = live.map(\.id) + (finished.isEmpty ? [] : ["done"])
         let hot = Set(live.filter { CrewTree.hot($0, requests: asking?.requests($0.id).count ?? 0) }.map(\.id))
         // A new one shows once the packet running down reaches it; the lead lights up as one gets back.
         // One that waits on the person shows at once: its request must not be answered unseen.
@@ -2749,6 +3231,7 @@ struct SessionCardView: View {
                             }
                             .foregroundStyle(main.asksInWords ? Color.white : Color.white.opacity(0.8))
                         }
+                        if let lines = card.taskLines { TaskList(lines: lines) }
                         if let main = card.main, hintRow == main.id {
                             Text(verbatim: Format.quietHint(main: true, calledBusy: main.calledBusy)).foregroundStyle(.white.opacity(0.6))
                                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
@@ -2770,7 +3253,8 @@ struct SessionCardView: View {
                 .padding(.leading, CardStyle.underMascot)
             }
             ForEach(live) { row in
-                AgentRowView(row: row, asking: asking, hint: hintRow == row.id, compact: compact, reserveHide: hide != nil || reserveHide, owner: card.owner)
+                AgentRowView(row: row, asking: asking, hint: hintRow == row.id, compact: compact, reserveHide: hide != nil || reserveHide, owner: card.owner,
+                             askedOpen: askedOpen.contains(row.id), toggleAsked: { toggleAsked(row.id); moved?() })
                     // Kept in place while hidden: its branch is drawn to where it stands.
                     .opacity(coming.contains(row.id) ? 0 : 1)
                     .animation(.easeOut(duration: 0.15), value: coming.contains(row.id))
@@ -2783,25 +3267,35 @@ struct SessionCardView: View {
                     .transition(.asymmetric(insertion: motion.rowEntrance, removal: .opacity.animation(.easeOut(duration: 0.1))))
             }
             if !finished.isEmpty {
-                DoneRow(agents: finished, expanded: showingDone) {
-                    toggleDone()
-                    // The rows that unfold push down the cards below, and their answer buttons with them.
-                    moved?()
+                VStack(alignment: .leading, spacing: CardStyle.block) {
+                    DoneRow(agents: finished, new: HandBack.newCount(card), expanded: showingDone) {
+                        toggleDone()
+                        // The lines that unfold push down the cards below, and their answer buttons with them.
+                        moved?()
+                    }
+                    ForEach(boxes) { row in
+                        // Looked at twice a minute, for its age.
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            HandBackBox(row: row, reading: reading.contains(row.id), toggle: { toggleReading(row.id); moved?() }, now: context.date)
+                        }
+                        .padding(.leading, CrewTree.indent).transition(.opacity)
+                    }
+                    ForEach(lines) { row in
+                        DoneLine(row: row)
+                            .padding(.leading, CrewTree.indent).transition(.opacity)
+                    }
                 }
                 .padding(.leading, CrewTree.indent)
                 // In once the rows over it have moved up: in at once, it showed through the last of them.
                 .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.15).delay(0.2)), removal: .opacity))
-                if showingDone {
-                    ForEach(finished) { row in
-                        AgentRowView(row: row, compact: compact, reserveHide: hide != nil || reserveHide, owner: card.owner)
-                            .padding(.leading, CrewTree.indent).transition(.opacity)
-                    }
-                }
             }
         }
         .padding(CardStyle.inset)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-        .overlayPreferenceValue(CrewAnchors.self) { CrewTreeView(anchors: $0, order: branches, hot: hot, pulses: pulses) }
+        .overlayPreferenceValue(CrewAnchors.self) { anchors in
+            CrewTreeView(anchors: anchors, order: branches, hot: hot, pulses: pulses)
+            if !(boxes + lines).isEmpty { CrewTreeView(anchors: anchors, root: "done", order: (boxes + lines).map(\.id), hot: []) }
+        }
         // Rows settle in as agents start, and the card closes up as they finish: also once a
         // packet has run up from one.
         .animation(motion.list, value: card.agents.map { $0.id + ($0.status == .done ? " done" : "") } + running.sorted())
@@ -2838,7 +3332,7 @@ extension SessionCardView {
     }
 
     /// For a session that was closed with a question up, or has stalled: it would otherwise
-    /// keep the bar flagged for up to an hour.
+    /// keep the bar flagged for up to an hour. And for an idle one the person is done with.
     struct HideButton: View {
         let name: String
         let action: () -> Void
@@ -2869,6 +3363,7 @@ extension SessionCardView {
 struct WayToAnswer: View {
     let owner: OwnerApp?
     @Environment(\.goTo) private var goTo
+    @Environment(\.setUpAnswers) private var setUp
 
     /// Words only where there is no button: the row already says "needs you", and the button names the app.
     static func words(appKnown: Bool) -> String? {
@@ -2879,12 +3374,25 @@ struct WayToAnswer: View {
         if let words = Self.words(appKnown: owner != nil) {
             Text(verbatim: words).foregroundStyle(.white.opacity(0.6))
         }
-        if let owner {
-            // Filled, as the one thing to do here.
-            Button { goTo(owner) } label: {
-                Text(verbatim: Format.goTo(app: owner.name)).panelButton(filled: true)
+        if owner != nil || setUp != nil {
+            HStack(spacing: 8) {
+                if let owner {
+                    // Filled, as the one thing to do now.
+                    Button { goTo(owner) } label: {
+                        Text(verbatim: Format.goTo(app: owner.name)).panelButton(filled: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let setUp {
+                    // Outlined: it is for the next request, not this one.
+                    Button(action: setUp) {
+                        Text(verbatim: Format.answerHereNextTime).panelButton()
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text(verbatim: Format.answerHereNextTimeHelp))
+                    .accessibilityHint(Text(verbatim: Format.answerHereNextTimeHelp))
+                }
             }
-            .buttonStyle(.plain)
             .padding(.top, 4)
         }
     }
@@ -2909,6 +3417,7 @@ struct JobList: View {
                     HStack(spacing: 6) {
                         Group {
                             switch job.kind {
+                            case .shell where job.serves: JobServer(size: 14, still: long)
                             case .shell: JobScreen(size: 14, still: long)
                             case .monitor: JobEye(size: 14).opacity(dim)
                             }
@@ -2932,23 +3441,108 @@ struct JobList: View {
     }
 }
 
-/// A card's finished subagents in one line. Click to list them.
+/// What a card shows of its session's task list: all of a short one, as Claude Code draws it
+/// under its spinner, and of a long one the tasks left, with the done ones folded to a line.
+struct TaskLines: Equatable {
+    static let most = 5
+    /// Done tasks folded into one line: only on a list too long to show whole.
+    var folded = 0
+    var shown: [TaskItem] = []
+    /// Tasks left that found no room, said on a line of their own.
+    var more = 0
+    var lines: Int { (folded > 0 ? 1 : 0) + shown.count + (more > 0 ? 1 : 0) }
+
+    /// nil once every task is done, or with none: Claude Code puts its list away then too.
+    init?(_ tasks: [TaskItem]) {
+        guard tasks.contains(where: { !$0.done }) else { return nil }
+        guard tasks.count > Self.most else { shown = tasks; return }
+        let left = tasks.filter { !$0.done }
+        folded = tasks.count - left.count
+        let room = Self.most - (folded > 0 ? 1 : 0)
+        shown = left.count > room ? Array(left.prefix(room - 1)) : left
+        more = left.count - shown.count
+    }
+}
+
+extension SessionCard {
+    /// The lead's task list on its card. Not while it waits on the person: what it asks comes first.
+    var taskLines: TaskLines? {
+        guard let main, main.status != .needsYou else { return nil }
+        return TaskLines(main.info.tasks)
+    }
+}
+
+/// A task's mark, as Claude Code draws it: a tick when done, a filled square under way, an empty one to do.
+struct TaskMark: View {
+    let status: String
+
+    var body: some View {
+        let done = status == "completed"
+        let now = status == "in_progress"
+        Image(systemName: done ? "checkmark" : now ? "square.fill" : "square")
+            .font(.system(size: 9, weight: .bold))
+            .frame(width: 14, height: 14)
+            .accessibilityLabel(Text(verbatim: done ? "done" : now ? "under way" : "to do"))
+    }
+}
+
+/// The lead's task list under its step line, in Claude Code's marks: a tick, struck through, for
+/// a task done, a filled square for the one under way, an empty one for one to do.
+struct TaskList: View {
+    let lines: TaskLines
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: CardStyle.line) {
+            if lines.folded > 0 { line(Format.tasksDone(lines.folded), status: "completed") }
+            ForEach(lines.shown, id: \.id) { task in
+                // verbatim: a task is the model's own words, never Markdown.
+                line(task.subject, status: task.status).help(Text(verbatim: task.subject))
+            }
+            if lines.more > 0 { Text(verbatim: Format.moreJobs(lines.more)).foregroundStyle(.white.opacity(0.6)) }
+        }
+        .font(CardStyle.aside)
+    }
+
+    private func line(_ text: String, status: String) -> some View {
+        let done = status == "completed"
+        let now = status == "in_progress"
+        return HStack(spacing: 6) {
+            TaskMark(status: status)
+            Text(verbatim: text).strikethrough(done).fontWeight(now ? .semibold : .regular).lineLimit(1)
+        }
+        // The one under way as bright as the name, the rest grey, the done ones fainter still.
+        .foregroundStyle(.white.opacity(done ? 0.4 : now ? 1 : 0.6))
+        .accessibilityElement(children: .combine)
+        // The tick came through as "selected": the line already says "done".
+        .accessibilityRemoveTraits(.isSelected)
+    }
+}
+
+/// A card's finished subagents behind their book, in one line. A click opens the book to their
+/// documents, or shuts it again.
 struct DoneRow: View {
     let agents: [AgentRow]
+    /// Documents in the book nobody has looked at yet.
+    var new = 0
     let expanded: Bool
     let toggle: () -> Void
 
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: 8) {
-                // The anchor on the envelope itself, so the line ends just short of it.
-                DoneEnvelope()
+                // Open while its lines are listed. The anchor on the book itself, so the line ends just short of it.
+                DoneBook(open: expanded)
                     .anchorPreference(key: CrewAnchors.self, value: .bounds) { ["done": $0] }
                     .frame(width: 20)
                 Text(verbatim: Format.done(agents.count)).foregroundStyle(.white.opacity(0.8))
+                // Green, the colour of done: what came back waits in the book, not on the person.
+                if new > 0 { Text(verbatim: Format.newDocs(new)).foregroundStyle(rgb(0x3CB55E)) }
+                // Folded, the task names: listed, the lines under it name them.
                 // verbatim: task names come from transcripts and must never be read as Markdown.
-                let names = agents.map { Format.rowTitle(task: $0.info.task, type: $0.info.type) }.joined(separator: " · ")
-                Text(verbatim: names).help(Text(verbatim: names))
+                if !expanded {
+                    let names = agents.map { Format.rowTitle(task: $0.info.task, type: $0.info.type) }.joined(separator: " · ")
+                    Text(verbatim: names).help(Text(verbatim: names))
+                }
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.white.opacity(0.6))
@@ -2960,8 +3554,8 @@ struct DoneRow: View {
             .hoverFill()
         }
         .buttonStyle(.plain)
-        .help(expanded ? "Hide done agents" : "Show done agents")
-        .accessibilityValue(Text(verbatim: expanded ? "Shown" : "Hidden"))
+        .help(expanded ? "Close the book" : "Open the book")
+        .accessibilityValue(Text(verbatim: expanded ? "Open" : "Shut"))
     }
 }
 
@@ -2976,9 +3570,14 @@ struct AgentRowView: View {
     var reserveHide = false
     /// The app the session runs in, for a request that has to be answered there.
     var owner: OwnerApp?
+    /// Whether the box with what it was asked is open, and how its triangle opens it. Nothing to
+    /// toggle, or a row that is done or was asked nothing: no triangle.
+    var askedOpen = false
+    var toggleAsked: (() -> Void)?
 
     var body: some View {
         let done = row.status == .done
+        let showsAsked = toggleAsked != nil && !done && !row.info.asked.isEmpty
         let extras = Format.rowExtras(task: row.info.task, type: row.info.type)
         let title = Format.rowTitle(task: row.info.task, type: row.info.type)
         // A request under the row says what is asked, in full: the step would repeat it or name something older.
@@ -3003,11 +3602,13 @@ struct AgentRowView: View {
                                 // The name first and whole while there is room: it is what tells
                                 // the rows apart. The step keeps a little, and takes what is left.
                                 Text(verbatim: title).help(Text(verbatim: title)).layoutPriority(1)
+                                askedMark(showsAsked)
                                 if !done, row.info.steps > 0 {
                                     step(extras: "", counted: false).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 96, alignment: .leading)
                                 }
                             } else {
                                 Text(verbatim: title).help(Text(verbatim: title))
+                                askedMark(showsAsked)
                             }
                             Spacer(minLength: 12)
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -3067,9 +3668,24 @@ struct AgentRowView: View {
                 }
             }
             .padding(.leading, CardStyle.underMascot)
+            if showsAsked, askedOpen { AskedBox(text: row.info.asked).padding(.leading, CardStyle.underMascot) }
         }
         // One level of dimming only: stacked on the 0.6 above, anything lower fails to read.
         .opacity(done ? 0.8 : 1)
+    }
+
+    /// The triangle after the title that opens the box with what the row was asked. A button of
+    /// its own: a click on it does not go on to the terminal.
+    @ViewBuilder private func askedMark(_ shown: Bool) -> some View {
+        if shown {
+            Button { toggleAsked?() } label: {
+                FoldMark(open: askedOpen).foregroundStyle(.white.opacity(0.6)).frame(width: 14, height: 14).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(askedOpen ? "Hide what it was asked" : "Show what it was asked")
+            .accessibilityLabel(Text(verbatim: "Asked"))
+            .accessibilityValue(Text(verbatim: askedOpen ? "Shown" : "Hidden"))
+        }
     }
 
     /// The step, how many there have been and, for a row gone silent, since when. With room to

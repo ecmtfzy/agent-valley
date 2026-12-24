@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 
 // Claude Code runs `AgentValley crew status` every few seconds: a command answers and exits
 // before any of the app is touched, so it stays quick and never puts a second notch on screen.
@@ -67,16 +68,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = AgentStore(roster: CrewSetup.folder(FileManager.default.homeDirectoryForCurrentUser)
         .appendingPathComponent(CrewSetup.rosterName),
         codexEvents: CodexEventStore.configuredJournal(),
-        codexRollouts: CodexLiveRollouts.configured())
+        codexRollouts: CodexLiveRollouts.configured(),
+        library: {
+            do { return try LibraryStore() } catch {
+                NSLog("AgentValley: the library would not open: \(error)")
+                return nil
+            }
+        }())
     private let limits = PlanLimitsClient()
     private let codexLimits = PlanLimitsClient(source: CodexLimitsSource())
     private let answers = AnswerStore()
+    private let desk = StopDesk()
     private let usage = UsageLedger(codexUsage: CodexUsageReader.configured())
     private var updates: Updates!
-    // Held for the life of the app: the desk's callbacks and the timers reach them weakly.
-    private let desk = StopDesk()
-    private var awayWatch: AwayWatch!
-    private var sender: SessionSender!
+    private lazy var dailyCount = DailyCount(settings: settings)
     private var notch: NotchWindowController?
     private var watches = Set<AnyCancellable>()
 
@@ -104,9 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 codexLimits.refreshAfterResume()
             }
             .store(in: &watches)
-        settings.$answers
-            .sink { [answers] on in answers.setEnabled(on); answers.checkPlugin() }
-            .store(in: &watches)
+        desk.holds = { [store] in store.codexMessageSessions.contains($0) }
+        answers.onStop = { [desk] stop, connection in
+            let hook = desk.arrived(stop) { connection.reply($0) }
+            connection.onClose = { [weak desk] in desk?.hookGone(hook) }
+        }
+        settings.$answers.filter { !$0 }.sink { [desk] _ in
+            desk.awayOn = false
+            desk.release()
+        }.store(in: &watches)
+        watches.formUnion(answers.follow(settings))
         settings.$goToTab
             .sink { [store] on in store.setTabs(on) }
             .store(in: &watches)
@@ -128,72 +140,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Open at login follows the app to a new folder, never to one that goes with the dmg.
         if !misplaced { LoginItem.follow(settings) }
         updates = Updates()
-        wireSending()
+        // Only a release counts: a build to work on the app has no update feed and sends nothing.
+        if updates.isAvailable {
+            settings.$dailyCount
+                .sink { [dailyCount] on in dailyCount.setEnabled(on) }
+                .store(in: &watches)
+            // The panel's answer to where the person heard about us goes as soon as it is picked.
+            // On the next turn: the published value is set only after the sink is told.
+            settings.$heardFrom
+                .receive(on: RunLoop.main)
+                .sink { [dailyCount] _ in dailyCount.sendHeard(); dailyCount.sendRating() }
+                .store(in: &watches)
+            // The same for the stars, or a final skip of the rating.
+            settings.$rating
+                .receive(on: RunLoop.main)
+                .sink { [dailyCount] _ in dailyCount.sendRating() }
+                .store(in: &watches)
+        }
+        answers.onIntro = { [store, settings, limits] request, connection in
+            // Each session's hook says how it pays, whether or not the crew's names are on.
+            if request.event == "SessionStart" { limits.record(session: request.session, login: request.login) }
+            guard CrewIntro.reachesStore(event: request.event, names: settings.crewNames) else { connection.reply(nil); return }
+            store.introduce(request, names: settings.crewNames, tags: settings.nameTags) { connection.reply($0) }
+        }
+        // Which sessions are open and what today cost, for how the open sessions pay.
+        store.$sessions
+            .sink { [limits] in limits.setLive(Set($0.filter { !$0.closed && !$0.id.hasPrefix("codex-") }.map(\.id))) }
+            .store(in: &watches)
+        usage.$summary
+            .sink { [limits] in limits.setSpend($0?.spentToday, unpriced: $0?.unpricedToday ?? []) }
+            .store(in: &watches)
         store.start()
-        notch = NotchWindowController(store: store, settings: settings, limits: limits, codexLimits: codexLimits, answers: answers, sound: SoundPlayer(settings: settings), usage: usage, updates: updates,
-                                      away: awayWatch, desk: desk)
+        if let library = store.library {
+            // What was handed back while the app was closed shows as new once the catch-up has it.
+            LibraryBackfill.run(root: URL(fileURLWithPath: store.root), into: library) { [store] in store.readUnread() }
+        }
+        notch = NotchWindowController(store: store, settings: settings, limits: limits, codexLimits: codexLimits, answers: answers, sound: SoundPlayer(settings: settings), usage: usage, updates: updates)
     }
 }
 
 extension AppDelegate {
-    /// Phone messages to sessions, Away mode and the button that shows it. Nothing sends yet:
-    /// a later change links the phone, and until then the button stays hidden.
-    private func wireSending() {
-        awayWatch = AwayWatch(desk: desk, lastInput: {
-            Date().addingTimeInterval(-CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!))
-        })
-        awayWatch.start()
-        let logFile = AnswerServer.defaultDirectory.appendingPathComponent("send.log")
-        desk.holds = { [store] in store.reach[$0]?.route == .stopHook }
-        sender = SessionSender(
-            reach: { [store] in store.reach[$0] },
-            // A hidden request still counts: the terminal asks all the same. The record is read
-            // fresh too: with the answers switch off, a prompt that opened this second shows only there.
-            asking: { [store, answers] session in
-                if answers.pending.contains(where: { $0.ask.session == session }) { return true }
-                guard let reach = store.reach[session] else { return false }
-                return reach.waitingOnPerson || (reach.process.map { AgentStore.recordWaitsOnPerson(pid: $0.pid, sessions: store.sessionsFolder) } ?? false)
-            },
-            holdsTab: { process, place in
-                let facts = AgentStore.facts(ofProcess: process.pid)
-                return place.map { TabGuard.claudeHoldsTab(facts, process: process, place: $0) } ?? TabGuard.claudeInFront(facts, process: process)
-            },
-            type: { text, place, check in
-                TabTyping.send(text, to: place, check: check, run: TabTyping.osascript, wait: Thread.sleep(forTimeInterval:))
-            },
-            superset: { workspace, terminal, text, check in
-                SupersetSend.send(workspace: workspace, terminal: terminal, text: text, check: check,
-                                  run: SupersetSend.run(SupersetSend.binary(home: FileManager.default.homeDirectoryForCurrentUser)),
-                                  wait: Thread.sleep(forTimeInterval:))
-            },
-            desk: desk,
-            away: { [awayWatch] in awayWatch?.turnOn($0) },
-            worker: DispatchQueue(label: "agent-valley.send"),
-            onStatus: { [store] id, session, status in
-                SendLog.write(id: id, route: store.reach[session]?.route.kind ?? "none", status: status, to: logFile)
-            })
-        answers.onStop = { [desk] stop, connection in
-            let hook = desk.arrived(stop) { connection.reply($0) }
-            connection.onClose = { [weak desk] in desk?.hookGone(hook) }
-        }
-        // Published values arrive before they are stored: look again once they have landed.
-        answers.$pending
-            .receive(on: DispatchQueue.main)
-            .sink { [sender] _ in sender?.askingChanged() }
-            .store(in: &watches)
-        store.$reach
-            .receive(on: DispatchQueue.main)
-            .sink { [sender] _ in sender?.askingChanged() }
-            .store(in: &watches)
-        store.$reach.combineLatest(awayWatch.$phoneLinked)
-            .sink { [awayWatch] reach, linked in
-                awayWatch?.buttonShown = linked && reach.values.contains { $0.route == .stopHook }
-            }
-            .store(in: &watches)
-    }
-
     /// Quitting ends every request without a decision and takes the socket file away.
     func applicationWillTerminate(_ notification: Notification) {
+        desk.release()
         answers.setEnabled(false)
     }
 }

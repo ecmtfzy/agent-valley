@@ -8,10 +8,17 @@
         ]
       }
     ],
-    "Stop": [
+    "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/stop.sh", "timeout": 86400 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/intro.sh", "timeout": 5 }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/intro.sh", "timeout": 5 }
         ]
       }
     ]

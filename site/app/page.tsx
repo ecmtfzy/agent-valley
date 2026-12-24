@@ -7,9 +7,11 @@ import { Footer } from '@/components/sections/footer';
 import { Funnies } from '@/components/sections/funnies';
 import { Hero } from '@/components/sections/hero';
 import { Install } from '@/components/sections/install';
+import { Maker } from '@/components/sections/maker';
 import { Nav } from '@/components/sections/nav';
 import { NeedsYou } from '@/components/sections/needs-you';
 import { Problem } from '@/components/sections/problem';
+import { Reviews } from '@/components/sections/reviews';
 import { Rows } from '@/components/sections/rows';
 import { Terminal } from '@/components/sections/terminal';
 import { Trust } from '@/components/sections/trust';
@@ -23,6 +25,7 @@ export default function Home() {
         <Hero />
         <Problem />
         <Crew />
+        <Maker />
         <Rows />
         <NeedsYou />
         <Costs />
@@ -30,11 +33,12 @@ export default function Home() {
         <Terminal />
         <Trust />
         <Also />
+        <Reviews />
         <Install />
         <Words />
         <Credits />
       </main>
-      <Footer hunt still />
+      <Footer still />
       <IdleSections />
     </>
   );

@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import Combine
 import XCTest
 @testable import AgentValley
@@ -19,10 +20,15 @@ final class AnswerStoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: home)
     }
 
-    private func ask(_ command: String = "ls", tool: String = "Bash", session: String = "/r/p/s1") -> Ask {
+    private func ask(_ command: String = "ls", tool: String = "Bash", session: String = "/r/p/s1", agent: String? = nil) -> Ask {
         let input: [String: Any] = tool == "Bash" ? ["command": command] : ["questions": [["question": command, "multiSelect": false, "options": [["label": "Red"], ["label": "Blue"]]]]]
-        return Ask(hookInput: try! JSONSerialization.data(withJSONObject: ["tool_name": tool, "tool_input": input, "transcript_path": session + ".jsonl"] as [String: Any]))!
+        var hook: [String: Any] = ["tool_name": tool, "tool_input": input, "transcript_path": session + ".jsonl"]
+        hook["agent_id"] = agent
+        return Ask(hookInput: try! JSONSerialization.data(withJSONObject: hook))!
     }
+
+    /// A command too long for the panel to show: it can only be agreed to in the terminal.
+    private let nine = Array(repeating: "ls", count: 9).joined(separator: "\n")
 
     @discardableResult
     private func add(_ ask: Ask) -> UUID {
@@ -72,6 +78,58 @@ final class AnswerStoreTests: XCTestCase {
         store.checkPlugin(registry: registry, plugin: plugin)
         store.setEnabled(false)
         XCTAssertFalse(store.pluginLost, "switched off: the line goes")
+    }
+
+    // Whether the plugin is in is looked at with the switch off too: until it is, cards point the way.
+    func testPluginInstalledIsCheckedWithTheSwitchOff() throws {
+        let list = home.appendingPathComponent("installed_plugins.json")
+        let registry = home.appendingPathComponent("known_marketplaces.json")
+        store.checkPlugin(registry: registry, installedList: list)
+        XCTAssertFalse(store.pluginInstalled, "no list yet")
+        try PluginPlaceTests.installedList(scope: "user").write(to: list)
+        store.checkPlugin(registry: registry, installedList: list)
+        XCTAssertTrue(store.pluginInstalled)
+        try PluginPlaceTests.installedList().write(to: list)
+        store.checkPlugin(registry: registry, installedList: list)
+        XCTAssertFalse(store.pluginInstalled, "taken out again")
+    }
+
+    // Installed while the app runs, the switch turns on, once: turned on in the same send, the two
+    // sinks called each other until the stack ran out.
+    func testAPluginPutInTurnsTheSwitchOn() throws {
+        let settings = Settings(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let list = home.appendingPathComponent("installed_plugins.json")
+        let watches = store.follow(settings, installedList: list)
+        XCTAssertFalse(settings.answers)
+        try PluginPlaceTests.installedList(scope: "user").write(to: list)
+        store.checkPlugin(installedList: list)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(settings.answers)
+        XCTAssertTrue(store.pluginInstalled)
+        // Install itself turns the switch on as well: no loop either.
+        try PluginPlaceTests.installedList().write(to: list)
+        store.checkPlugin(installedList: list)
+        settings.answers = false
+        try PluginPlaceTests.installedList(scope: "user").write(to: list)
+        settings.answers = true
+        store.checkPlugin(installedList: list)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(settings.answers)
+        withExtendedLifetime(watches) {}
+        store.setEnabled(false)
+    }
+
+    // Already in at launch with the switch off: the person switched it off, and it stays off.
+    func testAPluginAlreadyInLeavesTheSwitchAlone() throws {
+        let settings = Settings(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let list = home.appendingPathComponent("installed_plugins.json")
+        try PluginPlaceTests.installedList(scope: "user").write(to: list)
+        let watches = store.follow(settings, installedList: list)
+        store.checkPlugin(installedList: list)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertFalse(settings.answers)
+        XCTAssertTrue(store.pluginInstalled)
+        withExtendedLifetime(watches) {}
     }
 
     func testAnAnswerLeavesItsOutcomeForAMoment() {
@@ -208,6 +266,14 @@ final class AnswerStoreTests: XCTestCase {
         clock += 5
         XCTAssertEqual(store.answer(byKey: .allow, at: clock, in: shown, whole: { _ in true }, panelOpenedAt: nil), .refused(again, cut: false))
         XCTAssertEqual(replies.count, 1)
+    }
+
+    // A write whose value runs over lines cannot be shown whole, so a click cannot allow it.
+    func testAClickCannotAllowAWriteThePanelCannotShow() {
+        let input: [String: Any] = ["tool_name": "Write", "tool_input": ["file_path": "/tmp/a.txt", "content": "hello\n"], "transcript_path": "/r/p/s1.jsonl"]
+        let id = add(Ask(hookInput: try! JSONSerialization.data(withJSONObject: input))!)
+        click(id, .allow)
+        XCTAssertTrue(replies.isEmpty)
     }
 
     // What a key may answer depends on what the request is. A request that cannot be shown in
@@ -646,5 +712,98 @@ final class AnswerStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: home.appendingPathComponent("AV"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         store.setEnabled(true)
         XCTAssertEqual(store.state, .failed("its folder is open to other accounts"))
+    }
+
+    // MARK: a sub-agent's request
+
+    // Claude Code shows a sub-agent's prompt in the terminal only once every hook is done. One
+    // this panel cannot answer is let go at once, so the terminal asks now, and stays here, put
+    // away, until the transcript shows it answered.
+    func testASubAgentsRequestThePanelCannotAnswerIsLetGoAtOnce() {
+        let id = add(ask(nine, agent: "a1"))
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertNil(replies[0])
+        XCTAssertEqual(store.pending.map(\.hidden), [true])
+        let waiting = card(main: row("/r/p/s1.jsonl", status: .done), agents: [row("/r/p/s1/a1.jsonl", open: [nine])])
+        store.reconcile(with: [waiting])
+        XCTAssertEqual(store.overlay([waiting])[0].agents[0].status, .needsYou)
+        click(id, .deny)
+        XCTAssertEqual(replies.count, 1)
+        store.reconcile(with: [card(main: row("/r/p/s1.jsonl", status: .done), agents: [row("/r/p/s1/a1.jsonl", closed: [(nine, clock)])])])
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertEqual(store.settled.map(\.outcome), [.inTerminal])
+        XCTAssertEqual(replies.count, 1)
+    }
+
+    // Claude Code's record says only that the session waits, and the main row takes it. With the
+    // request under a sub-agent, the wait is that agent's: one "needs you" on the card, not two.
+    func testASubAgentsRequestTakesTheWaitOffTheMainRow() {
+        add(ask(nine, agent: "a1"))
+        var lead = AgentInfo()
+        lead.lastActivity = clock.addingTimeInterval(-30)
+        let waiting = card(main: AgentRow(id: "/r/p/s1.jsonl", info: lead, status: .needsYou, elapsed: 0, quietFor: 21),
+                           agents: [row("/r/p/s1/a1.jsonl", open: [nine])])
+        store.reconcile(with: [waiting])
+        let shown = store.overlay([waiting])
+        XCTAssertEqual(shown[0].agents[0].status, .needsYou)
+        XCTAssertEqual(shown[0].main?.status, .working)
+        XCTAssertEqual(AgentStore.count(.needsYou, in: shown), 1)
+    }
+
+    // One the panel can answer is held: answered here, it never waits in the terminal. Put away,
+    // it is let go, so the terminal asks. A main session's prompt shows while its hook waits, so
+    // its requests are held whatever the panel can do with them.
+    func testASubAgentsRequestIsHeldOnlyWhileThePanelCanAnswerIt() {
+        let main = add(ask(nine))
+        let agent = add(ask("ls", agent: "a1"))
+        XCTAssertTrue(replies.isEmpty)
+        clock += 5
+        XCTAssertTrue(store.hide(agent, clickAt: clock, panelOpenedAt: clock.addingTimeInterval(-5)))
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertNil(replies[0])
+        clock += 5
+        XCTAssertTrue(store.hide(main, clickAt: clock, panelOpenedAt: clock.addingTimeInterval(-5)))
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(store.pending.map(\.id), [main, agent])
+    }
+
+    // Let go, it has no hook left to end it: it goes when the hook would have given up.
+    func testASubAgentsRequestLetGoEndsWhenItsHookWouldHave() {
+        add(ask(nine, agent: "a1"))
+        clock += AnswerStore.hookLimit - 1
+        store.reconcile(with: [])
+        XCTAssertEqual(store.pending.count, 1)
+        clock += 1
+        store.reconcile(with: [])
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertTrue(store.settled.isEmpty)
+        XCTAssertEqual(replies.count, 1)
+    }
+
+    private func raw(_ tool: String, _ input: [String: Any], agent: String? = "a1") -> Ask {
+        var hook: [String: Any] = ["tool_name": tool, "tool_input": input, "transcript_path": "/r/p/s1.jsonl"]
+        hook["agent_id"] = agent
+        return Ask(hookInput: try! JSONSerialization.data(withJSONObject: hook))!
+    }
+
+    private func twoQuestions() -> Ask {
+        let q = { (text: String) -> [String: Any] in ["question": text, "multiSelect": false, "options": [["label": "Red"], ["label": "Blue"]]] }
+        return raw("AskUserQuestion", ["questions": [q("Which?"), q("And?")]])
+    }
+
+    private func longWrite() -> Ask { raw("Write", ["file_path": "/r/a.txt", "content": nine]) }
+
+    private func plan() -> Ask { raw("ExitPlanMode", ["plan": "Step one\nStep two"]) }
+
+    private func previewQuestion() -> Ask {
+        raw("AskUserQuestion", ["questions": [["question": "Which?", "multiSelect": false, "options": [["label": "Red", "preview": "x"], ["label": "Blue"]]]]])
+    }
+
+    // Whatever its kind, a sub-agent's request the panel cannot answer is let go at once.
+    func testASubAgentsRequestOfAnyKindThePanelCannotAnswerIsLetGoAtOnce() {
+        for ask in [longWrite(), plan(), twoQuestions(), previewQuestion()] { add(ask) }
+        XCTAssertEqual(replies.count, 4)
+        XCTAssertEqual(store.pending.map(\.hidden), [true, true, true, true])
+        XCTAssertEqual(store.pending.map(\.released), [true, true, true, true])
     }
 }

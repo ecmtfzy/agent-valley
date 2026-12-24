@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import CoreText
 import XCTest
 @testable import AgentValley
@@ -9,6 +10,71 @@ final class CrewFontTests: XCTestCase {
         // The bar's pictures come after every face.
         XCTAssertEqual(CrewFont.Picture.allCases.map(\.character), ["\u{3F4D7}", "\u{3F4D8}", "\u{3F4D9}"])
         XCTAssertLessThanOrEqual(CrewFont.Picture.van.scalar, CrewFont.lastScalar, "past the end of Ghostty's font line")
+        // The panel's marks come after the pictures.
+        XCTAssertEqual(CrewFont.Mark.allCases.map(\.character), ["\u{3F4DA}", "\u{3F4DB}", "\u{3F4DC}"])
+        XCTAssertLessThanOrEqual(CrewFont.Mark.worktree.scalar, CrewFont.lastScalar, "past the end of Ghostty's font line")
+    }
+
+    func testUntaggedGivesEachTagBackItsName() {
+        let walt = CrewFont.Tag.text(.lead(LeadLook(face: 1, hair: 4, shirt: 6))), judy = CrewFont.Tag.text(.plan)
+        let felix = CrewFont.Tag.text(.other(shirt: 2)), mug = CrewFont.Picture.mug.character
+        XCTAssertEqual(CrewFont.untagged("\(walt) hands it to \(judy), then \(felix)\(mug)."), "**Walt** hands it to **Judy**, then **Felix**.")
+        XCTAssertEqual(CrewFont.untagged("No tags here."), "No tags here.")
+        // A bare badge, with the name in plain text or none, and an older three-character tag.
+        let badge = String(walt.unicodeScalars.first!), next = String(UnicodeScalar(CrewFont.Tag.lastScalar + 1)!)
+        XCTAssertEqual(CrewFont.untagged("\(badge) Walt, then \(badge)."), "Walt, then Walt.")
+        XCTAssertEqual(CrewFont.untagged("Ask \(badge)\(next)\(next) now."), "Ask Walt now.")
+    }
+
+    // iTerm's solid plan badges come right after the rings, one character a part as in the first set.
+    func testTheSolidBadgesComeAfterTheRings() {
+        let solid = CrewFont.Badge.allCases.flatMap { $0.text(solid: true).unicodeScalars.map(\.value) }
+        XCTAssertEqual(solid, Array(CrewFont.Bar.lastScalar + 1...CrewFont.Bar.lastScalar + UInt32(solid.count)))
+        XCTAssertEqual(solid.count, CrewFont.Badge.allCases.flatMap { $0.text.unicodeScalars }.count)
+        XCTAssertLessThanOrEqual(solid.last!, CrewFont.lastScalar, "past the end of Ghostty's font line")
+    }
+
+    // One badge a look, right after the marks, then the name in bold.
+    func testEveryTagHasItsOwnBadgeAfterTheMarks() {
+        let tags = CrewFont.Tag.kinds.map(CrewFont.Tag.text)
+        XCTAssertEqual(tags.count, 7 + 4 * 6 * 7)
+        XCTAssertEqual(tags.map { $0.unicodeScalars.first!.value }, Array(CrewFont.Tag.firstScalar...CrewFont.Tag.lastScalar))
+        XCTAssertEqual(CrewFont.Tag.firstScalar, CrewFont.Mark.worktree.scalar + 1)
+        XCTAssertLessThanOrEqual(CrewFont.Tag.lastScalar, CrewFont.lastScalar, "past the end of Ghostty's font line")
+        XCTAssertEqual(String(CrewFont.Tag.text(.plan).unicodeScalars.dropFirst()), " **Judy**")
+        // Every head says whose it is.
+        XCTAssertEqual(CrewFont.Tag.kinds.map { CrewFont.Tag.who(head: CrewFont.Tag.text($0).unicodeScalars.first!.value) }, CrewFont.Tag.kinds.map(CrewFont.Tag.who))
+    }
+
+    /// Each mark stands inside its two cells, from a little under the line to below the top.
+    // A badge for each plan Claude sells, after the tags, so no code a font shipped moves.
+    func testBadgesFollowTheTags() {
+        XCTAssertEqual(CrewFont.Badge.free.firstScalar, CrewFont.Tag.lastScalar + 1)
+        let all = CrewFont.Badge.allCases.flatMap { $0.text.unicodeScalars.map(\.value) }
+        XCTAssertEqual(all, Array(CrewFont.Badge.free.firstScalar...CrewFont.Badge.lastScalar))
+        XCTAssertEqual(CrewFont.Badge.ultra.text.unicodeScalars.count, 3)
+        XCTAssertEqual(CrewFont.Badge(plan: "ultra"), .ultra)
+        XCTAssertNil(CrewFont.Badge(plan: "Max 20x"))
+    }
+
+    // The ring is one character in steps of 5%, at least one step above 0%.
+    func testRingsFillInStepsAfterTheBadges() {
+        let first = CrewFont.Bar.firstScalar
+        func level(_ percent: Double) -> UInt32 { CrewFont.Bar.text(percent).unicodeScalars.first!.value - first }
+        XCTAssertEqual(first, CrewFont.Badge.lastScalar + 1)
+        XCTAssertEqual([0, 0.4, 50, 62, 100, 130].map(level), [0, 1, 10, 12, 20, 20])
+        XCTAssertEqual(CrewFont.Bar.text(62).unicodeScalars.count, 1)
+        XCTAssertLessThanOrEqual(CrewFont.Bar.lastScalar, CrewFont.lastScalar, "past the end of Ghostty's font line")
+    }
+
+    func testMarksFitTheirCells() {
+        for mark in CrewFont.Mark.allCases {
+            let points = mark.contours.flatMap { $0 }
+            XCTAssertGreaterThan(points.map(\.x).min()!, 0, "\(mark)")
+            XCTAssertLessThan(points.map(\.x).max()!, 1440, "\(mark)")
+            XCTAssertGreaterThan(points.map(\.y).min()!, -200, "\(mark)")
+            XCTAssertLessThan(points.map(\.y).max()!, 1000, "\(mark)")
+        }
     }
 
     func testCodepointsFollowTheFixedOrder() {
@@ -65,7 +131,7 @@ final class CrewFontTests: XCTestCase {
             let hex = try XCTUnwrap(UInt32(rect[3] as! String, radix: 16))
             for x in x0..<x1 { grid[y][x] = hex }
         }
-        let cells = MascotView.pose(.afro, status: .needsYou, callsOut: true, blink: false, wave: 0)
+        let cells = Person.afro.posed(status: .needsYou, callsOut: true, blink: false, wave: 0)
         XCTAssertEqual(grid, cells.map { $0.map(Person.afro.hex) })
         XCTAssertEqual(try face(0x3F005)["opacity"] as? Double, 0.45)
 
@@ -75,7 +141,7 @@ final class CrewFontTests: XCTestCase {
             let x0 = rect[0] as! Int, x1 = rect[1] as! Int, y = rect[2] as! Int
             for x in x0..<x1 { grid[y][x] = try XCTUnwrap(UInt32(rect[3] as! String, radix: 16)) }
         }
-        let working = MascotView.pose(.afro, status: .working, callsOut: false, blink: false, wave: 0)
+        let working = Person.afro.posed(status: .working, callsOut: false, blink: false, wave: 0)
         let held = MascotView.hold(.searching, working, under: Person.afro.underEyes, tick: MascotView.stillTick)
         XCTAssertEqual(grid, held.map { $0.map(Person.afro.hex) })
 
@@ -97,7 +163,7 @@ final class CrewFontTests: XCTestCase {
         let font = CTFontCreateWithGraphicsFont(graphics, 1200, nil, nil)
         XCTAssertEqual(CTFontCopyName(font, kCTFontUniqueNameKey) as String?, CrewFont.uniqueName, "Run testing/crew-font.sh")
         XCTAssertEqual(CTFontCopyFamilyName(font) as String, CrewFont.family)
-        for scalar in CrewFont.faces.map(\.scalar) + CrewFont.Picture.allCases.map(\.scalar) {
+        for scalar in CrewFont.faces.map(\.scalar) + CrewFont.Picture.allCases.map(\.scalar) + CrewFont.Mark.allCases.map(\.scalar) {
             let units = Array(String(UnicodeScalar(scalar)!).utf16)
             var glyphs = [CGGlyph](repeating: 0, count: units.count)
             XCTAssertTrue(CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count), "U+\(String(scalar, radix: 16)) has no glyph")

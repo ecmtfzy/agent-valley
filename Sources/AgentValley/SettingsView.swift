@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -6,20 +7,31 @@ import SwiftUI
 /// twenty rows; four pages, until 2026-10-15, left two of them a row or two; two pages then grew
 /// to fifteen rows on one. Five since 2026-10-21, each on one subject, and none of them bare: a
 /// row that hangs on a switch is dimmed while it is off, not taken away.
+///
+/// In the order a Mac app's settings run (2026-10-30): General first, then the setup the app
+/// needs to do its work, the person's own sounds and keys, what the pictures mean, and About
+/// last, where its update dot is always found.
 enum SettingsTab: String, CaseIterable {
     /// What the list shows and counts, and opening at login.
     case general
+    /// What is put into Claude Code by hand: the plugin that answers, and the crew in the terminal.
+    case claudeCode
     /// The sounds, and the hours they keep still.
     case sounds
     /// The key that opens the panel, and where a session leads.
     case shortcuts
-    /// What is put into Claude Code by hand: the plugin that answers, and the crew in the terminal.
-    case claudeCode
+    /// What the pictures and the bar's numbers mean: the legend, once a button of its own.
+    case symbols
     /// Which app this is and what it will not do, its updates, and the way out at the end.
     case about
 
     /// The word on its tab.
-    var label: String { self == .claudeCode ? "Claude Code" : rawValue.capitalized }
+    var label: String {
+        switch self {
+        case .claudeCode: return "Claude Code"
+        default: return rawValue.capitalized
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -34,21 +46,30 @@ struct SettingsView: View {
     var displays: [DisplayChoice] = []
     /// The page shown. Kept by the panel, which also sends the person to a row on one.
     @Binding var tab: SettingsTab
+    /// The legend's page shown on the Symbols page. Kept by the panel, which its key opens on the keys.
+    var legendTab: Binding<LegendTab> = .constant(.mascots)
     /// Back to the agents.
     let back: () -> Void
     /// The command last copied, so its button can say so for a moment.
     @State private var copied: String?
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    /// Install is running. Its button waits, so a second press does not run it twice.
+    @State private var installing = false
+    /// What became of the last press of Install, while this page is up.
+    @State private var installResult: PluginInstall.Result?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 // The way back, in words: the gear that led here is the only other one.
-                BackToAgents(action: back)
+                // Both at their own width: six pages fit beside the way back a little closer together.
+                BackToAgents(action: back).fixedSize()
                 Spacer(minLength: 0)
-                PageTabs(title: "Settings pages", pages: SettingsTab.allCases, label: { $0.label }, selection: $tab,
+                PageTabs(title: "Settings pages", pages: SettingsTab.allCases, label: { $0.label },
+                         selection: $tab, inset: 5,
                          note: { $0 == .about ? updates.waiting.map(Format.updateWaiting) : nil })
+                    .fixedSize()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -75,6 +96,7 @@ struct SettingsView: View {
                 case .shortcuts: shortcuts
                 case .claudeCode: claudeCode
                 case .about: about
+                case .symbols: Legend(tab: legendTab)
                 }
             }
             .padding([.horizontal, .bottom], 14)
@@ -92,8 +114,15 @@ struct SettingsView: View {
             }
         }
         SettingGroup {
-            SettingRow(title: "Claude plan limits", caption: Format.limitsCaption, note: limitsNote(limits, provider: .claude)) {
-                Switch(title: "Claude plan limits", isOn: $settings.planLimits)
+            // Paid per use there are no limits to read, so the same switch shows today's spend.
+            if let login = limits.login, login.payPerUse {
+                SettingRow(title: "Spend today", caption: Format.payPerUseCaption(via: login.badge)) {
+                    Switch(title: "Spend today", isOn: $settings.planLimits)
+                }
+            } else {
+                SettingRow(title: "Claude plan limits", caption: Format.limitsCaption, note: limitsNote(limits, provider: .claude)) {
+                    Switch(title: "Claude plan limits", isOn: $settings.planLimits)
+                }
             }
             SettingRow(title: "Codex plan limits", caption: Format.codexLimitsCaption, note: limitsNote(codexLimits, provider: .codex)) {
                 Switch(title: "Codex plan limits", isOn: $settings.codexPlanLimits)
@@ -127,6 +156,10 @@ struct SettingsView: View {
             SettingRow(title: "Sounds", caption: Format.soundsCaption) {
                 Switch(title: "Sounds", isOn: $settings.sounds)
             }
+            SettingRow(title: "Volume") {
+                VolumeSlider(title: "Volume", value: $settings.soundVolume)
+            }
+            .dimmed(!settings.sounds)
         }
         SettingGroup {
             SettingRow(title: "Voice") {
@@ -186,10 +219,20 @@ struct SettingsView: View {
     @ViewBuilder private var claudeCode: some View {
         SettingGroup {
             VStack(alignment: .leading, spacing: 10) {
-                SettingRow(title: "Answer from the notch", caption: Format.answersCaption(on: settings.answers)) {
+                SettingRow(title: "Answer from the notch", caption: Format.answersCaption(installed: answers.pluginInstalled)) {
                     Switch(title: "Answer from the notch", isOn: $settings.answers)
                 }
-                if settings.answers { install }
+                // Names go over the same socket: with Answer off there is no way in.
+                SettingRow(title: "Crew names in Claude Code", caption: Format.crewNamesCaption) {
+                    Switch(title: "Crew names in Claude Code", isOn: $settings.crewNames)
+                }
+                .disabled(!settings.answers)
+                SettingRow(title: "Name tags", caption: Format.nameTagsCaption) {
+                    Switch(title: "Name tags", isOn: $settings.nameTags)
+                }
+                .disabled(!settings.answers || !settings.crewNames)
+                // Shown with the switch off too while the plugin is not in: the cards that wait send people here.
+                if settings.answers || !answers.pluginInstalled { install }
             }
             // What was put in by hand comes out by hand, and the way out is there whether or not
             // the switch is on: switching off does not take the plugin out. After the command
@@ -213,22 +256,28 @@ struct SettingsView: View {
         }
     }
 
-    /// What the plugin does and how to put it in, under its switch once that is on.
-    /// The person installs it themselves: the app never writes into ~/.claude.
+    /// What the plugin does and how to put it in, under its switch. The person puts it in: the
+    /// button runs Claude Code's own command only when pressed, and the app never writes into ~/.claude.
     @ViewBuilder private var install: some View {
         VStack(alignment: .leading, spacing: 6) {
             let command = Format.installCommand(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL, replacing: answers.pluginLost)
             // What it does before how to put it in, and each in full: none of it may end in "…".
             Text(verbatim: Format.pluginWhat).settingCaption()
-            Text(verbatim: Format.installSteps.run).settingCaption().padding(.top, 2)
-            // Whole, however long the app's path is: it is run in a terminal as it stands.
-            commandRow(command, spoken: "Copy the install command")
-            if answers.pluginLost {
-                // In full white, as a failure on this page is.
-                Text(verbatim: Format.pluginLostNote).settingCaption(failure: true)
+            if !answers.pluginInstalled || answers.pluginLost {
+                installButton(command).padding(.top, 2)
+                Text(verbatim: Format.installSteps.run).settingCaption().padding(.top, 2)
+                // Whole, however long the app's path is: it can be run in a terminal as it stands.
+                commandRow(command, spoken: "Copy the install command")
+                if answers.pluginLost {
+                    // In full white, as a failure on this page is.
+                    Text(verbatim: Format.pluginLostNote).settingCaption(failure: true)
+                }
+                Text(verbatim: Format.marketplaceNote).settingCaption()
+            }
+            if let installResult {
+                Text(verbatim: Format.installResult(installResult)).settingCaption(failure: installResult != .installed)
             }
             Text(verbatim: Format.installSteps.restart).settingCaption()
-            Text(verbatim: Format.marketplaceNote).settingCaption()
             if let status = Format.answersStatus(answers.state, now: Date()) {
                 // A failure in full white, as every other one on this page.
                 Text(verbatim: status).settingCaption(failure: answers.state.isFailure).lineLimit(3)
@@ -271,6 +320,11 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                 }
             }
+            SettingGroup {
+                SettingRow(title: Format.dailyCountTitle, caption: Format.dailyCountCaption) {
+                    Switch(title: Format.dailyCountTitle, isOn: $settings.dailyCount)
+                }
+            }
         }
         SettingGroup {
             // The crew's tip jar. The browser opens it; the app itself stays offline.
@@ -284,12 +338,23 @@ struct SettingsView: View {
             Button {
                 NSWorkspace.shared.open(Format.bugReport(
                     version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                    macOS: ProcessInfo.processInfo.operatingSystemVersion, mac: Self.macModel))
+                    macOS: ProcessInfo.processInfo.operatingSystemVersion, mac: Self.macAndScreen))
             } label: {
                 quietLabel("Report a bug", symbol: "ladybug")
             }
             .buttonStyle(.plain)
             .accessibilityHint("Opens a new GitHub issue in your browser")
+            Button { NSWorkspace.shared.open(URL(string: "https://agentvalley.app/privacy/")!) } label: {
+                quietLabel("Privacy", symbol: "hand.raised")
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the privacy page in your browser")
+            // Ours and Sparkle's, put in the bundle by build-app.sh; a build run straight from swift has none.
+            if let licenses = Bundle.main.url(forResource: "Licenses", withExtension: "txt") {
+                Button { NSWorkspace.shared.open(licenses) } label: { quietLabel("Licenses", symbol: "doc.text") }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens the license text")
+            }
         }
         // Last, quiet and out of the boxes: the rarest action, kept away from anything clicked in passing.
         Button { NSApp.terminate(nil) } label: {
@@ -326,10 +391,41 @@ struct SettingsView: View {
         return String(cString: model)
     }
 
+    /// The model and, when the Mac has a display of its own, how that display's top edge is cut.
+    private static var macAndScreen: String {
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { CGDisplayIsBuiltin($0) != 0 } ?? false
+        }) else { return macModel }
+        let gap = screen.auxiliaryTopLeftArea.flatMap { left in screen.auxiliaryTopRightArea.map { screen.frame.width - left.width - $0.width } }
+        return macModel + ", " + Format.screenReport(frame: screen.frame, inset: screen.safeAreaInsets.top, gap: gap, cutout: screen.cutout, safeAperture: screen.safeAperture)
+    }
+
     /// Why the limits are missing, under their switch: the status row only has room to say that they are.
     private func limitsNote(_ client: PlanLimitsClient, provider: PlanLimitsProvider) -> String? {
         if case .unavailable(let reason) = client.display { return Format.limitsReason(reason, provider: provider) }
         return nil
+    }
+
+    /// Runs the install command off the main thread, then turns the switch on once it is in.
+    private func installButton(_ command: String) -> some View {
+        Button {
+            installing = true
+            installResult = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = PluginInstall.run(command)
+                DispatchQueue.main.async {
+                    installing = false
+                    installResult = result
+                    guard result == .installed else { return }
+                    settings.answers = true
+                    answers.checkPlugin()
+                }
+            }
+        } label: {
+            Text(verbatim: installing ? Format.installing : Format.installButton).panelButton(filled: true)
+        }
+        .buttonStyle(.plain)
+        .disabled(installing)
     }
 
     /// A command to run in a terminal, in full, with a button that copies it.
@@ -467,20 +563,9 @@ enum LegendTab: String, CaseIterable {
 struct Legend: View {
     /// The page shown. Kept by whoever shows the legend, so that its key can open it on the keys.
     @Binding var tab: LegendTab
-    /// Puts the legend away, where it stands at the head of the list. Nil on the settings page,
-    /// which has its own way back.
-    var back: (() -> Void)? = nil
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                // As on the settings page: the way back on the left, the pages on the right.
-                if let back {
-                    BackToAgents(action: back)
-                    Spacer(minLength: 0)
-                }
-                PageTabs(title: Format.legendTitle, pages: LegendTab.allCases, label: { $0.label }, selection: $tab)
-            }
+            PageTabs(title: Format.legendTitle, pages: LegendTab.allCases, label: { $0.label }, selection: $tab)
             switch tab {
             case .mascots: mascots
             case .bar: bar
@@ -507,12 +592,41 @@ struct Legend: View {
             item("needs you", flag: .needsYou)
             item("idle or done", status: .done)
         }
+        // What a working one holds, named by the tool as the step line writes it. The terminal
+        // in hand looks like the green screen of a job left running: both are on this page.
+        HStack(spacing: 12) {
+            item("thinking", status: .working, activity: .thinking)
+            item("Read", status: .working, activity: .reading)
+            item("Edit", status: .working, activity: .typing)
+            item("Bash", status: .working, activity: .running)
+            item("Grep", status: .working, activity: .searching)
+            item("Agent", status: .working, activity: .calling)
+        }
+        // The rest a card can show, at the mascots' size. The book's two looks on a row of their own: with more it ran past the page.
+        HStack(spacing: 12) {
+            mark("finished, click to open") { DoneBook(size: 14 * 10 / 12).frame(width: 14) }
+            mark("open, click to close") { DoneBook(open: true, size: 14 * 10 / 12).frame(width: 14) }
+        }
+        HStack(spacing: 12) {
+            mark("what one handed back") { DocIcon().frame(width: 14) }
+            mark("Monitor job") { JobEye(size: 14) }
+        }
+        HStack(spacing: 12) {
+            mark("job left running") { JobScreen(size: 14) }
+            mark("server left running") { JobServer(size: 14) }
+        }
+        // The lead's task list, in Claude Code's own marks.
+        HStack(spacing: 12) {
+            mark("task done") { TaskMark(status: "completed").opacity(0.4) }
+            mark("under way") { TaskMark(status: "in_progress") }
+            mark("to do") { TaskMark(status: "pending").opacity(0.6) }
+        }
         caption(Format.quietCaption)
         caption(Format.timeCaption)
     }
 
     @ViewBuilder private var bar: some View {
-        // The bar's numbers, drawn as the bar draws them.
+        // The bar's numbers, drawn as the bar draws them: their colours say what they count.
         HStack(spacing: 12) {
             mark("needs you") { BarBadge(count: 1) }
             mark("working") { Text(verbatim: "2").bold() }
@@ -525,10 +639,15 @@ struct Legend: View {
             }
             mark("longest wait") { Text(verbatim: "12m").bold().foregroundStyle(MascotFlag.red) }
         }
-        caption(Format.barCaption)
+        // With nobody at work, the bar shows these in the mascot's place.
+        HStack(spacing: 12) {
+            mark("nothing running") { Mug(size: 14) }
+            mark("job left running") { JobScreen(size: 14) }
+            mark("only servers running") { JobServer(size: 14) }
+        }
+        caption(Format.barMascotCaption)
         caption(Format.ringCaption)
         caption(Format.waitCaption)
-        caption(Format.barMascotCaption)
         caption(Format.beatCaption)
         caption(Format.displayCaption)
     }
@@ -558,10 +677,10 @@ struct Legend: View {
         Text(verbatim: text).foregroundStyle(.white.opacity(0.6)).lineLimit(lines).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func item(_ label: String, kinds: [MascotKind] = [.general], status: AgentStatus = .needsYou, flag: MascotFlag? = nil) -> some View {
+    private func item(_ label: String, kinds: [MascotKind] = [.general], status: AgentStatus = .needsYou, flag: MascotFlag? = nil, activity: Activity? = nil) -> some View {
         HStack(spacing: 6) {
             ForEach(Array(kinds.enumerated()), id: \.offset) { _, kind in
-                MascotView(status: status, kind: kind, size: 14, flag: flag)
+                MascotView(status: status, kind: kind, size: 14, flag: flag, activity: activity)
             }
             Text(verbatim: label).foregroundStyle(.white.opacity(0.8)).fixedSize()
         }
@@ -571,12 +690,23 @@ struct Legend: View {
 
 /// One setting: its name in bold, what it does under it, smaller and grey. At one size and
 /// weight the two read as one block, and a name could not be told from its caption.
-private struct SettingRow<Control: View>: View {
+struct SettingRow<Control: View>: View {
     let title: String
     var caption: String? = nil
     /// Something that needs the person's attention, in full white under the name.
     var note: String? = nil
     @ViewBuilder let control: Control
+    /// Something big between the name and the caption, on a line of its own.
+    var above: AnyView? = nil
+
+    init(title: String, caption: String? = nil, note: String? = nil, @ViewBuilder above: () -> some View, @ViewBuilder control: () -> Control) {
+        self.title = title; self.caption = caption; self.note = note
+        self.above = AnyView(above()); self.control = control()
+    }
+
+    init(title: String, caption: String? = nil, note: String? = nil, @ViewBuilder control: () -> Control) {
+        self.title = title; self.caption = caption; self.note = note; self.control = control()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -585,6 +715,7 @@ private struct SettingRow<Control: View>: View {
                 Spacer()
                 control
             }
+            if let above { above }
             // What is wrong comes first, in full white: under a caption of four lines it sat
             // below the edge of the page.
             if let note {
@@ -599,7 +730,7 @@ private struct SettingRow<Control: View>: View {
 }
 
 /// Settings on one subject in one box, a thin line between each, as System Settings has them.
-private struct SettingGroup<Content: View>: View {
+struct SettingGroup<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -668,6 +799,8 @@ struct PageTabs<Page: Hashable>: View {
     let pages: [Page]
     let label: (Page) -> String
     @Binding var selection: Page
+    /// Room either side of each page's name.
+    var inset: CGFloat = 8
     /// What waits on a page: a green dot after its name, and these words to a screen reader.
     var note: (Page) -> String? = { _ in nil }
 
@@ -677,13 +810,13 @@ struct PageTabs<Page: Hashable>: View {
                 Button { selection = page } label: {
                     Text(verbatim: label(page))
                         .foregroundStyle(page == selection ? Color.white : Color.white.opacity(0.6))
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, inset)
                         .frame(height: 22)
                         .overlay(alignment: .bottom) {
-                            Rectangle().fill(page == selection ? Color.white : Color.clear).frame(height: 2).padding(.horizontal, 8)
+                            Rectangle().fill(page == selection ? Color.white : Color.clear).frame(height: 2).padding(.horizontal, inset)
                         }
                         // In the room after the name: the tabs keep their places as it comes and goes.
-                        .overlay(alignment: .topTrailing) { if note(page) != nil { UpdateDot().padding(.top, 2).padding(.trailing, -3) } }
+                        .overlay(alignment: .topTrailing) { if note(page) != nil { UpdateDot().padding(.top, 2).padding(.trailing, inset - 11) } }
                         .contentShape(Rectangle())
                         .hoverFill()
                 }
@@ -739,6 +872,50 @@ struct ChoiceBar<Value: Hashable>: View {
         .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: title))
+    }
+}
+
+/// How loud the app's sounds are: a knob dragged along a line, landing on a mark when near one.
+/// A drag, not a system slider: the panel never becomes the key window. The setting, and the
+/// line it sets off, change only when the knob is let go.
+private struct VolumeSlider: View {
+    let title: String
+    @Binding var value: Double
+    /// Where the knob is while it is held.
+    @State private var held: Double?
+    private let width: CGFloat = 150
+
+    /// Where along the line a volume sits, from its start.
+    private func x(_ volume: Double) -> CGFloat { width * volume / Sound.loudest }
+    /// The volume under a point of the control, which starts the knob's half before the line.
+    private func volume(at x: CGFloat) -> Double { Sound.volume(dragged: (x - 7) / width * Sound.loudest) }
+
+    var body: some View {
+        let shown = held ?? value
+        HStack(spacing: 8) {
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.2)).frame(width: width, height: 4)
+                Capsule().fill(Color.white.opacity(0.8)).frame(width: x(shown), height: 4)
+                ForEach(Sound.volumeMarks, id: \.self) { mark in
+                    RoundedRectangle(cornerRadius: 1).fill(Color.white.opacity(0.35))
+                        .frame(width: 2, height: 10).offset(x: x(mark) - 1)
+                }
+                Circle().fill(Color.white).frame(width: 14, height: 14).offset(x: x(shown) - 7)
+            }
+            .frame(width: width, height: 20, alignment: .leading)
+            // Room for the knob's half past either end, which takes the drag too.
+            .padding(.horizontal, 7)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { held = volume(at: $0.location.x) }
+                .onEnded { value = volume(at: $0.location.x); held = nil })
+            Text(verbatim: Format.volume(shown)).settingCaption().monospacedDigit().frame(width: 34, alignment: .trailing)
+        }
+        // A slider to a screen reader, moved mark to mark: on its own it was an unknown element.
+        .accessibilityRepresentation {
+            Slider(value: $value, in: 0...Sound.loudest, step: 0.25) { Text(verbatim: title) }
+                .accessibilityValue(Text(verbatim: Format.volume(value)))
+        }
     }
 }
 

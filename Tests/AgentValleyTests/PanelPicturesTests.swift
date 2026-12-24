@@ -243,6 +243,53 @@ final class PanelPicturesTests: XCTestCase {
         print("motion frames every \(String(format: "%.1f", mean * 1000))ms on average, \(String(format: "%.1f", (gaps.min() ?? 0) * 1000))-\(String(format: "%.1f", (gaps.max() ?? 0) * 1000))ms")
     }
 
+    /// The island moving: shut, the alert, shut, open, shut again, a frame every 30th of a
+    /// second as the springs run. `island-motion.ffconcat` lists them for pictures.sh.
+    private func islandMotion(state: NotchState, window: NSWindow, islandOn: () -> Void, open: () -> Void, shut: () -> Void) throws {
+        let fm = FileManager.default
+        for file in (try? fm.contentsOfDirectory(atPath: out)) ?? [] where file.hasPrefix("island-motion") {
+            try? fm.removeItem(atPath: "\(out)/\(file)")
+        }
+        window.backgroundColor = NSColor(white: 0.91, alpha: 1)
+        islandOn()
+        pump(1.2)
+        // The top of the window only: the pill and the card hang from it. Even sizes for the video.
+        let crop = CGRect(x: 0, y: 0, width: 600, height: 640)
+        let rect = host.isFlipped ? crop : CGRect(x: 0, y: host.bounds.height - crop.height, width: crop.width, height: crop.height)
+        var concat = ["ffconcat version 1.0"]
+        var n = 0
+        var last = Date()
+        func film(_ seconds: Double) throws {
+            let start = Date()
+            for i in 0..<Int(seconds * 30) {
+                RunLoop.main.run(until: start.addingTimeInterval(Double(i) / 30))
+                host.layoutSubtreeIfNeeded()
+                guard let image = host.bitmapImageRepForCachingDisplay(in: rect) else { continue }
+                host.cacheDisplay(in: rect, to: image)
+                let file = String(format: "island-motion-%04d.png", n)
+                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)/\(file)"))
+                let now = Date()
+                if n > 0 { concat.append("duration \(now.timeIntervalSince(last))") }
+                concat.append("file '\(file)'")
+                last = now
+                n += 1
+            }
+        }
+        try film(0.7)
+        state.alerting = true
+        try film(2.0)
+        state.alerting = false
+        try film(1.0)
+        open()
+        try film(2.0)
+        shut()
+        try film(1.2)
+        concat.append("duration 0.5")
+        // The last one again: the concat reader drops the last file's duration.
+        concat.append(concat[concat.count - 2])
+        try (concat.joined(separator: "\n") + "\n").write(toFile: "\(out)/island-motion.ffconcat", atomically: true, encoding: .utf8)
+    }
+
     func testDrawThePanelOffTheScreen() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let home = environment["PANEL_PICTURES_HOME"], let out = environment["PANEL_PICTURES_OUT"] else {
@@ -271,7 +318,7 @@ final class PanelPicturesTests: XCTestCase {
             : scene.hasPrefix("history") ? try madeUpLedger(in: home + "/history")
             : UsageLedger(root: root, database: URL(fileURLWithPath: home + "/history.sqlite"))
         // For the update scene, a release's: its About page has the Updates box. Never started.
-        let updates = scene == "update" ? Updates(info: ["SUFeedURL": "https://example.invalid/appcast.xml", "SUPublicEDKey": "k"], starts: false)
+        let updates = scene == "update" || scene == "heard" ? Updates(info: ["SUFeedURL": "https://example.invalid/appcast.xml", "SUPublicEDKey": "k"], starts: false)
             : Updates(info: [:])
         // For the fishing scenes, a plan limit that has run out: the 5-hour one, or the weekly one.
         // Their signs' pictures from the repo: here there is no app bundle to find them in.
@@ -286,17 +333,24 @@ final class PanelPicturesTests: XCTestCase {
                 ? PlanLimits(fiveHour: PlanLimit(usedPercent: 12, resetsAt: soon), week: PlanLimit(usedPercent: 100, resetsAt: later))
                 : PlanLimits(fiveHour: PlanLimit(usedPercent: 100, resetsAt: soon), week: PlanLimit(usedPercent: 64, resetsAt: later))))
             limits.setEnabled(true)
+        } else if scene == "weekly" {
+            // A plan with no 5-hour window, as Ultra came: the ring takes the weekly one.
+            limits = PlanLimitsClient(source: FixedLimits(limits: PlanLimits(fiveHour: nil, week: PlanLimit(usedPercent: 90, resetsAt: Date().addingTimeInterval(37 * 3600)), plan: "Ultra")))
+            limits.setEnabled(true)
+        } else if scene == "payperuse" {
+            // An API-key login, paid per use: today's spend where the limits go.
+            limits = PlanLimitsClient(source: FixedLimits(limits: PlanLimits(fiveHour: nil, week: nil)),
+                                      defaults: UserDefaults(suiteName: "pictures-\(UUID().uuidString)")!)
+            limits.record(session: "pictures", login: .api)
+            limits.setSpend(["pictures": 4.27], unpriced: [])
+            settings.planLimits = true
+            limits.setEnabled(true)
         } else {
             limits = PlanLimitsClient()
         }
-        let desk = StopDesk()
-        // Its Away flag goes in a folder of its own, never beside the running app's socket.
-        let awayFolder = FileManager.default.temporaryDirectory.appendingPathComponent("pictures-away-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: awayFolder) }
-        let away = AwayWatch(desk: desk, folder: awayFolder, lastInput: { .distantPast })
+        let sound = SoundPlayer(settings: settings)
         host = NSHostingView(rootView: PanelView(store: store, state: state, settings: settings, limits: limits, answers: answers,
-                                                 sound: SoundPlayer(settings: settings), usage: usage, updates: updates,
-                                                 away: away, desk: desk))
+                                                 sound: sound, usage: usage, updates: updates))
         // Far to the left of any display. In the window list, so that it draws and animates.
         let window = NSWindow(contentRect: CGRect(x: -4000, y: 0, width: 600, height: 960), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
@@ -305,15 +359,28 @@ final class PanelPicturesTests: XCTestCase {
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
 
+        func shown() -> [SessionCard] {
+            AgentStore.ordered(AgentStore.showing(answers.overlay(store.sessions), hidden: state.hidden), by: settings.grouping)
+        }
         func list() -> SessionList {
-            AgentStore.arrange(AgentStore.ordered(AgentStore.showing(answers.overlay(store.sessions), hidden: state.hidden), by: settings.grouping),
-                               idle: settings.idleSessions, keeping: answers.settledSessions)
+            AgentStore.arrange(shown(), idle: settings.idleSessions, keeping: answers.settledSessions.union(HandBack.holding(shown(), openedAt: state.openedAt)),
+                               shut: settings.grouping == .projects ? state.shutProjects : [])
         }
         func walked() -> [String] { list().walked(idleExpanded: state.idleExpanded).map(\.id) }
         func open() {
             state.expanded = true
             state.openedAt = Date()
             state.opens += 1
+        }
+        func shut() {
+            state.expanded = false
+            state.openedAt = nil
+        }
+        /// The island's size on the 1512x982 screen, as the window code would set it.
+        func islandOn() {
+            state.appleIsland = CGRect(x: 701, y: 951, width: 110, height: 28)
+            state.barHeight = 28
+            state.notchWidth = 110
         }
 
         /// What the plugin's hook would send for one of the made-up sessions, handed straight to the store.
@@ -331,6 +398,7 @@ final class PanelPicturesTests: XCTestCase {
         /// change with it.
         func checkHeight() {
             let list = list()
+            let keeping = answers.settledSessions.union(HandBack.holding(shown(), openedAt: state.openedAt))
             let putAway = AgentStore.putAway(answers.overlay(store.sessions), hidden: state.hidden)
             let compact = Format.oneLineRows(liveAgents: list.cards.reduce(0) { $0 + $1.liveAgents().count })
             let headers: Set<String> = list.cards.count + list.folded.count < 2 ? [] : settings.grouping == .projects
@@ -340,23 +408,29 @@ final class PanelPicturesTests: XCTestCase {
                 state.keyboard,
             ].filter { $0 }.count)
             let room = NotchGeometry.listRoom(screen: state.screenFrame, barHeight: state.barHeight)
-            let entries = list.cards.map { card in
+            let fitted = list.cards.map { card in
+                if list.shut.contains(card.id) {
+                    let line: CGFloat = headers.contains(card.id) ? ListFit.header : 0
+                    return ListFit.Entry(id: card.id, full: line, row: line, keepsFull: true, quiet: false, header: headers.contains(card.id))
+                }
                 let session = AnswerStore.sessionID(of: card)
+                let open = state.doneShown[card.id] ?? false
                 return ListFit.Entry(
                     id: card.id,
                     full: ListFit.fullHeight(card, header: headers.contains(card.id),
                                              requests: { answers.requests(forRow: $0, in: card).map { ListFit.requestHeight($0.ask.kind, hidden: $0.hidden) } },
                                              settled: { answers.settled(forRow: $0, in: card).count }, hintRow: list.hintRow,
-                                             showingDone: state.doneExpanded.contains(card.id), oneLineAgents: compact),
+                                             showingDone: open, oneLineAgents: compact,
+                                             asked: state.askedOpen, boxes: HandBack.boxes(card, open: open), reading: state.readingAll),
                     row: ListFit.rowHeight(header: headers.contains(card.id)),
-                    keepsFull: card.group == .needsYou || answers.pending.contains { $0.ask.session == session } || answers.settledSessions.contains(session)
-                        || state.doneExpanded.contains(card.id),
+                    keepsFull: card.group == .needsYou || answers.pending.contains { $0.ask.session == session } || keeping.contains(session)
+                        || open || card.liveAgents().contains { state.askedOpen.contains($0.id) },
                     quiet: card.group == .quiet || card.group == .idle,
                     header: headers.contains(card.id),
                     crew: !card.liveAgents().isEmpty)
             }
-            let folded = ListFit.compact(entries, room: room - ListFit.padding - under)
-            let estimate = ListFit.padding + ListFit.height(entries, folded: folded) + under
+            let folded = ListFit.compact(fitted, room: room - ListFit.padding - under)
+            let estimate = ListFit.padding + ListFit.height(fitted, folded: folded) + under
             print("estimate \(estimate) measured \(state.contentHeight) room \(room)")
             XCTAssertEqual(estimate, state.contentHeight, accuracy: 12)
         }
@@ -366,6 +440,15 @@ final class PanelPicturesTests: XCTestCase {
             open()
             picture("open")
             checkHeight()
+        case "shut":
+            // Each project with more than one session shut by its line: a line each is left.
+            open()
+            let byProject = Dictionary(grouping: shown(), by: \.projectKey)
+            state.shutProjects = Set(byProject.filter { $0.value.count > 1 }.keys)
+            picture("shut")
+            checkHeight()
+            state.shutProjects = []
+            picture("opened-again")
         case "roomy":
             // The checkout alone: room for its full card, so its crew lines are in sight. The
             // README's card has jobs now and stays listed, so it goes with the rest.
@@ -374,6 +457,107 @@ final class PanelPicturesTests: XCTestCase {
             }
             open()
             picture("open")
+            checkHeight()
+            // Its book opened by a click: its finished sub-agents in it, a line from it to each.
+            // Then shut again, which folds them all.
+            if let checkout = store.sessions.first(where: { $0.name == "Refactor checkout flow" }) {
+                state.doneShown[checkout.id] = true
+                picture("done-open")
+                state.doneShown[checkout.id] = false
+                picture("done-folded")
+            }
+        case "handback":
+            // The checkout alone, as roomy. Plan's finished answer comes back to a shut book, "1 new"
+            // beside it; the book opened, Plan's document in it; the Asked box of a sub-agent at work;
+            // Plan's document read whole; and the panel shut and opened again after a look: the book
+            // as the person left it, Plan no longer new. Then the same on the STATUS page.
+            for card in store.sessions where card.name != "Refactor checkout flow" {
+                state.hidden[card.id] = Date()
+            }
+            func rowID(_ task: String) throws -> String {
+                let checkout = try XCTUnwrap(store.sessions.first { $0.name == "Refactor checkout flow" })
+                return try XCTUnwrap(checkout.agents.first { $0.info.task == task }).id
+            }
+            let plan = try rowID("Plan the tax rounding fix"), map = try rowID("Map payment call sites")
+            // demo.py's Plan answered before the app launched, so nobody could have missed it. Each
+            // page gets a fresh answer, as one that came in while the store watched.
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            func answers() throws {
+                // Markdown, as a sub-agent writes it: the document draws it with its marks faint.
+                let answer = "**Round once at the total**, not per line.\n\n## Why\n- Per-line rounding adds up to a cent or two on a cart of twelve cheap items.\n- The payment provider rounds the grand total once, so that is the number to match.\n\n## Files\n- `src/cart/tax.ts` and `src/cart/tax.test.ts`\n- `src/receipt/format.ts` needs no change, see [the receipt notes](https://example.com/receipt)."
+                let line: [String: Any] = ["type": "assistant", "timestamp": iso.string(from: Date()),
+                    "message": ["role": "assistant", "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+                                "usage": ["input_tokens": 900, "cache_read_input_tokens": 30_000, "output_tokens": 210],
+                                "content": [["type": "text", "text": answer]]]]
+                let handle = try XCTUnwrap(FileHandle(forWritingAtPath: plan))
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data((String(decoding: try JSONSerialization.data(withJSONObject: line), as: UTF8.self) + "\n").utf8))
+                // A turn counts as ended after ten quiet seconds.
+                pump(12)
+            }
+            for grouping in [Grouping.projects, .status] {
+                settings.grouping = grouping
+                let page = grouping == .projects ? "all" : "status"
+                state.askedOpen = []
+                state.readingAll = []
+                let checkout = try XCTUnwrap(store.sessions.first { $0.name == "Refactor checkout flow" }).id
+                state.doneShown[checkout] = nil
+                // Shut while it comes in: an open panel would see it at once and call it seen.
+                state.expanded = false
+                try answers()
+                open()
+                picture("\(page)-open")
+                checkHeight()
+                state.doneShown[checkout] = true
+                picture("\(page)-book")
+                checkHeight()
+                state.askedOpen = [map]
+                picture("\(page)-asked")
+                checkHeight()
+                state.askedOpen = []
+                state.readingAll = [plan]
+                picture("\(page)-read-all")
+                checkHeight()
+                // Seen while open (the time is after the opening), then shut and opened again.
+                store.saw([plan], at: Date())
+                pump()
+                state.readingAll = []
+                state.expanded = false
+                pump(0.3)
+                open()
+                picture("\(page)-reopened")
+                checkHeight()
+            }
+            // Run the cart tests sends its coverage run to the background and ends its turn to wait,
+            // and Claude Code tells the lead so: still among the working, by the job it waits on, and no box.
+            let verify = try rowID("Run the cart tests")
+            let lead = try XCTUnwrap(store.sessions.first { $0.name == "Refactor checkout flow" }?.main?.id)
+            let lines: [[String: Any]] = [
+                ["type": "user", "timestamp": iso.string(from: Date()), "toolUseResult": ["backgroundTaskId": "bcart1"],
+                 "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "v0", "content": "Command running in background with ID: bcart1."]]]],
+                ["type": "assistant", "timestamp": iso.string(from: Date()),
+                 "message": ["role": "assistant", "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+                             "usage": ["input_tokens": 900, "cache_read_input_tokens": 30_000, "output_tokens": 40],
+                             "content": [["type": "text", "text": "The coverage run is going in the background. I'll report once it ends."]]]],
+            ]
+            let notice = "<task-notification>\n<task-id>verify</task-id>\n<status>completed</status>\n"
+                + "<summary>Agent \"Run the cart tests\" is waiting on its own background work</summary>\n</task-notification>"
+            let told: [String: Any] = ["type": "queue-operation", "operation": "enqueue", "timestamp": iso.string(from: Date().addingTimeInterval(0.2)), "content": notice]
+            for (path, written) in [(verify, lines), (lead, [told])] {
+                let handle = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+                try handle.seekToEnd()
+                for line in written {
+                    try handle.write(contentsOf: Data((String(decoding: try JSONSerialization.data(withJSONObject: line), as: UTF8.self) + "\n").utf8))
+                }
+                try handle.close()
+            }
+            settings.grouping = .projects
+            state.expanded = false
+            pump(12)
+            open()
+            picture("all-waiting-on-job")
             checkHeight()
         case "crew":
             // A sub-agent of the checkout asks to run a command: its branch red, the card whole,
@@ -416,7 +600,7 @@ final class PanelPicturesTests: XCTestCase {
             picture("first-launch")
         case "legend":
             open()
-            state.showingLegend = true
+            state.toggleLegend()
             for tab in LegendTab.allCases {
                 state.legendTab = tab
                 picture(tab.rawValue)
@@ -497,6 +681,22 @@ final class PanelPicturesTests: XCTestCase {
             // Looked at: every dot goes.
             updates.waiting = nil
             picture("about-looked")
+        case "heard":
+            // A release that counts asks once where the person heard about us. Answered, it goes.
+            open()
+            picture("ask")
+            spoken("ask")
+            settings.heardFrom = "Facebook"
+            picture("answered")
+            spoken("answered")
+            // A week on, the stars; a star pressed, the follow-up.
+            settings.ratingClockAt = Date().addingTimeInterval(-8 * 86_400)
+            picture("stars")
+            spoken("stars")
+            click(atTopLeftOffset: CGPoint(x: 142, y: 119))
+            XCTAssertEqual(settings.rating, 4)
+            picture("followup")
+            spoken("followup")
         case "tokens":
             // The sessions put away, so that the line at the foot of the list is in sight.
             for card in store.sessions { state.hidden[card.id] = Date() }
@@ -509,16 +709,40 @@ final class PanelPicturesTests: XCTestCase {
             open()
             picture("page")
             spoken("page")
-        case "away":
-            // One phone message that did not go, through the desk's own path, then Away on.
-            _ = desk.deliver(id: UUID(), session: "demo", text: "Run the tests again and tell me what failed. Use `swift test`, not **npm**.")
-            desk.release()
-            away.phoneLinked = true
-            away.buttonShown = true
-            away.turnOn(.phoneButton)
+        case "island":
+            // A 14-inch notch as it is, then a Mac with an island in its place (the 2026 OLED
+            // MacBook Pro): a floating pill, its two-row alert, and the floating card. The window
+            // is the menu bar's grey here so that the gap above the pill shows.
+            state.barHeight = 32
+            state.notchWidth = 185
+            picture("notch")
+            window.backgroundColor = NSColor(white: 0.91, alpha: 1)
+            islandOn()
+            picture("shut")
+            state.alerting = true
+            picture("alert")
+            state.alerting = false
+            open()
+            picture("open")
+        case "island-motion":
+            try islandMotion(state: state, window: window, islandOn: islandOn, open: open, shut: shut)
+        case "payperuse":
+            for login in [LoginKind.api, .bedrock, .vertex] {
+                limits.record(session: "pictures", login: login)
+                picture("shut-\(login.rawValue)")
+            }
+            limits.record(session: "pictures", login: .api)
             open()
             picture("open")
             spoken("open")
+            state.showingSettings = true
+            state.settingsTab = .general
+            picture("settings")
+        case "weekly":
+            picture("shut")
+            spoken("shut")
+            open()
+            picture("open")
         case "fishing", "fishing-week":
             // Everyone done for now, so that the bar has the fish and the sign hangs over an empty list.
             for card in store.sessions { state.hidden[card.id] = Date() }

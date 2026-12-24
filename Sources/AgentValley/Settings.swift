@@ -133,6 +133,12 @@ final class Settings: ObservableObject {
         didSet { defaults.set(soundStyle.rawValue, forKey: Key.soundStyle) }
     }
 
+    /// How loud every sound of the app is, 0 to `Sound.loudest`, against the Mac's own volume:
+    /// the crew turned down under a film, or up past its clips. 1 until the person moves it.
+    @Published var soundVolume: Double {
+        didSet { defaults.set(soundVolume, forKey: Key.soundVolume) }
+    }
+
     /// The crew's scene when a plan limit runs out and when it is back.
     @Published var soundScenes: Bool {
         didSet { defaults.set(soundScenes, forKey: Key.soundScenes) }
@@ -183,6 +189,61 @@ final class Settings: ObservableObject {
         didSet { defaults.set(display, forKey: Key.display) }
     }
 
+    /// Whether a release sends its one anonymous count a day (DailyCount). On from the start,
+    /// the owner's pick: a count that waits to be turned on counts almost nobody.
+    @Published var dailyCount: Bool {
+        didSet { defaults.set(dailyCount, forKey: Key.dailyCount) }
+    }
+
+    /// When this Mac's count last went out; nil before the first one.
+    var countedAt: Date? {
+        get { defaults.object(forKey: Key.countedAt) as? Date }
+        set { defaults.set(newValue, forKey: Key.countedAt) }
+    }
+
+    /// Where the person heard about us, or `HeardFrom.skipped`; nil while the panel still asks.
+    @Published var heardFrom: String? {
+        didSet { defaults.set(heardFrom, forKey: Key.heardFrom) }
+    }
+
+    /// When the person first skipped the question; it comes back a week later.
+    @Published var heardSkippedAt: Date? {
+        didSet { defaults.set(heardSkippedAt, forKey: Key.heardSkippedAt) }
+    }
+
+    /// Whether that answer has gone out.
+    var heardSent: Bool {
+        get { defaults.bool(forKey: Key.heardSent) }
+        set { defaults.set(newValue, forKey: Key.heardSent) }
+    }
+
+    /// When the heard box was first seen done; the rating asks a week after.
+    var ratingClockAt: Date? {
+        get { defaults.object(forKey: Key.ratingClockAt) as? Date }
+        set { defaults.set(newValue, forKey: Key.ratingClockAt) }
+    }
+
+    /// Starts that week, once, as soon as the heard box is done.
+    func startRatingClock(now: Date = Date()) {
+        if ratingClockAt == nil, heardFrom != nil { ratingClockAt = now }
+    }
+
+    /// The stars (1 to 5), or `AppRating.skipped`; nil while the panel still asks.
+    @Published var rating: Int? {
+        didSet { defaults.set(rating, forKey: Key.rating) }
+    }
+
+    /// When the person first skipped the rating; it comes back a week later.
+    @Published var ratingSkippedAt: Date? {
+        didSet { defaults.set(ratingSkippedAt, forKey: Key.ratingSkippedAt) }
+    }
+
+    /// Whether the rating has gone out.
+    var ratingSent: Bool {
+        get { defaults.bool(forKey: Key.ratingSent) }
+        set { defaults.set(newValue, forKey: Key.ratingSent) }
+    }
+
     private let defaults: UserDefaults
 
     /// True until `markLaunched`: the app has never run on this Mac.
@@ -217,6 +278,8 @@ final class Settings: ObservableObject {
         soundFinished = defaults.object(forKey: Key.soundFinished) as? Bool ?? true
         soundScenes = defaults.object(forKey: Key.soundScenes) as? Bool ?? true
         soundStyle = SoundStyle(rawValue: defaults.string(forKey: Key.soundStyle) ?? "") ?? .crew
+        let volume = defaults.object(forKey: Key.soundVolume) as? Double ?? 1
+        soundVolume = (0...Sound.loudest).contains(volume) ? volume : 1
         let remind = defaults.object(forKey: Key.remindMinutes) as? Int ?? 0
         remindMinutes = Self.remindChoices.contains(remind) ? remind : 0
         quietHours = defaults.object(forKey: Key.quietHours) as? Bool ?? false
@@ -226,6 +289,24 @@ final class Settings: ObservableObject {
         grouping = Grouping(rawValue: defaults.string(forKey: Key.grouping) ?? "") ?? .projects
         tokenUse = defaults.object(forKey: Key.tokenUse) as? Bool ?? true
         display = defaults.string(forKey: Key.display) ?? DisplayChoice.automatic.id
+        dailyCount = defaults.object(forKey: Key.dailyCount) as? Bool ?? true
+        heardFrom = defaults.string(forKey: Key.heardFrom)
+        heardSkippedAt = defaults.object(forKey: Key.heardSkippedAt) as? Date
+        rating = defaults.object(forKey: Key.rating) as? Int
+        ratingSkippedAt = defaults.object(forKey: Key.ratingSkippedAt) as? Date
+        crewNames = defaults.object(forKey: Key.crewNames) as? Bool ?? true
+        nameTags = defaults.object(forKey: Key.nameTags) as? Bool ?? true
+    }
+
+    /// Whether a new session and its sub-agents are told which of the crew they are, through the
+    /// plugin. Needs `answers`: its socket is the way in.
+    @Published var crewNames: Bool {
+        didSet { defaults.set(crewNames, forKey: Key.crewNames) }
+    }
+
+    /// Whether those names come as name tags in the crew font, where the terminal draws them.
+    @Published var nameTags: Bool {
+        didSet { defaults.set(nameTags, forKey: Key.nameTags) }
     }
 
     /// A stored hour of the day, or the default when it is missing or is not one. Read as an
@@ -245,10 +326,13 @@ final class Settings: ObservableObject {
         static let shortcut = "shortcut"
         static let shortcutKey = "shortcutKey"
         static let sounds = "sounds"
+        static let crewNames = "crewNames"
+        static let nameTags = "nameTags"
         static let soundNeedsYou = "soundNeedsYou"
         static let soundFinished = "soundFinished"
         static let soundStyle = "soundStyle"
         static let soundScenes = "soundScenes"
+        static let soundVolume = "soundVolume"
         static let remindMinutes = "remindMinutes"
         static let quietHours = "quietHours"
         static let quietFrom = "quietFrom"
@@ -258,5 +342,14 @@ final class Settings: ObservableObject {
         static let tokenUse = "tokenUse"
         static let display = "display"
         static let loginItemPath = "loginItemPath"
+        static let dailyCount = "dailyCount"
+        static let countedAt = "countedAt"
+        static let heardFrom = "heardFrom"
+        static let heardSkippedAt = "heardSkippedAt"
+        static let heardSent = "heardSent"
+        static let ratingClockAt = "ratingClockAt"
+        static let rating = "rating"
+        static let ratingSkippedAt = "ratingSkippedAt"
+        static let ratingSent = "ratingSent"
     }
 }

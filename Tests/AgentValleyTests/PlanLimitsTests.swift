@@ -18,6 +18,15 @@ final class PlanLimitsTests: XCTestCase {
         XCTAssertEqual(PlanLimitsReader.login(fromKeychainItem: data(""), now: now), .failure(.noLogin))
     }
 
+    func testAConsoleLoginIsPayPerUseButAMissingItemIsNot() {
+        let now = date("2026-10-12T02:00:00Z")
+        let console = data(#"{"claudeAiOauth":{"accessToken":"fixture","scopes":["user:profile"]}}"#)
+        XCTAssertEqual(PlanLimitsReader.login(fromKeychainItem: console, now: now), .failure(.notSubscribed))
+        XCTAssertEqual(PlanLimitsReader.login(securityStatus: 44, item: console, now: now), .failure(.noLogin))
+        let plan = data(#"{"claudeAiOauth":{"accessToken":"fixture","scopes":["user:inference"]}}"#)
+        XCTAssertEqual(PlanLimitsReader.login(fromKeychainItem: plan, now: now), .success("fixture"))
+    }
+
     func testAReplyIsSortedIntoNumbersOrAReason() {
         func reply(_ status: Int) -> HTTPURLResponse { HTTPURLResponse(url: KeychainLimitsSource.endpoint, statusCode: status, httpVersion: nil, headerFields: nil)! }
         let good = data(#"{"limits":[{"kind":"session","percent":40}]}"#)
@@ -234,6 +243,7 @@ final class PlanLimitsTests: XCTestCase {
     func testUnknownRingStatesStayDistinctFromDisabledAndRealZeroUsage() {
         typealias Display = PlanLimitsClient.Display
         XCTAssertNil(Display.off.ringState)
+        XCTAssertNil(Display.payPerUse(PayPerUse(via: "API", spentToday: 4)).ringState)
         XCTAssertEqual(Display.loading.ringState, .loading)
         XCTAssertEqual(Display.unavailable(.loginExpired).ringState, .unavailable(.loginExpired))
         XCTAssertEqual(Display.limits(PlanLimits(fiveHour: nil, week: nil), asOf: nil).ringState,
@@ -245,6 +255,41 @@ final class PlanLimitsTests: XCTestCase {
                        .value(LimitRing(limit: zero, stale: false, weekly: true)))
         XCTAssertEqual(Display.limits(PlanLimits(fiveHour: nil, week: zero, provider: .codex), asOf: nil).ringState,
                        .value(LimitRing(limit: zero, stale: false, weekly: true)))
+    }
+
+    // The usage reply names no plan: it comes from Claude Code's own file, as in the terminal.
+    func testThePlanComesFromClaudeCodesFile() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        XCTAssertNil(KeychainLimitsSource.plan(home: home, environment: [:]))
+        try Data(#"{"oauthAccount": {"planDisplayName": "Ultra"}}"#.utf8).write(to: home.appendingPathComponent(".claude.json"))
+        XCTAssertEqual(KeychainLimitsSource.plan(home: home, environment: [:]), "Ultra")
+    }
+
+    func testCodexPlanNameStaysWithItsOwnLimits() throws {
+        let reply = data(#"{"rateLimits":{"limitId":"codex","planType":"pro","primary":{"usedPercent":10,"windowDurationMins":300}},"ordinaryUsageAllowed":true}"#)
+        let limits = try XCTUnwrap(CodexPlanLimitsReader.parse(reply))
+        XCTAssertEqual(limits.provider, .codex)
+        XCTAssertEqual(limits.plan, "pro")
+        XCTAssertEqual(limits.ordinaryUsageAllowed, true)
+    }
+
+    func testRecoveryTransportKeepsThePlanNameWithoutReadingAnAccount() throws {
+        let command = ClaudeCLIUsageSource.Command(executable: URL(fileURLWithPath: "/usr/bin/printf"),
+            arguments: ["%s", #"{"five_hour":{"utilization":8}}"#])
+        let source = ClaudeCLIUsageSource(command: { command }, plan: { "Ultra" })
+        var answer: Result<PlanLimits, LimitsFailure>?
+        let cancel = source.fetch { answer = $0 }
+        defer { cancel() }
+        let deadline = Date().addingTimeInterval(3)
+        while answer == nil, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let limits = try XCTUnwrap(answer).get()
+        XCTAssertEqual(limits.plan, "Ultra")
+        XCTAssertEqual(limits.provider, .claude)
+        XCTAssertEqual(limits.fiveHour?.usedPercent, 8)
     }
 
     // The crew goes fishing only while a window has run out, and is back with the later of two.

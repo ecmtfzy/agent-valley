@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The requests waiting for the person, and the only place a decision is sent from.
@@ -14,7 +15,14 @@ final class AnswerStore: ObservableObject {
         /// Put away by the person. It still waits, and its row still says so, but nothing
         /// here answers it any more: that is done in the terminal.
         var hidden = false
+        /// Its hook was let go, so the terminal asks: a sub-agent's request put away, or one the
+        /// panel cannot answer, which goes at once. It stays, put away, until the transcript
+        /// shows it answered.
+        var released = false
     }
+
+    /// How long the plugin's hook waits for an answer (its timeout in hooks.json).
+    static let hookLimit: TimeInterval = 600
 
     /// How a request ended, when that is known. A hook that goes away without a word was denied
     /// in the terminal, timed out or lost its session, and a call can leave the transcript's
@@ -68,11 +76,16 @@ final class AnswerStore: ObservableObject {
     private var server: AnswerServer?
     private var replies: [UUID: (Data?) -> Bool] = [:]
 
-    /// Where a Stop hook goes. Unset, it is answered with nothing at once and Claude ends its turn.
+    /// Where a SessionStart or SubagentStart hook asking for its name goes. Unset, it gets none.
+    var onIntro: ((CrewIntroRequest, AnswerConnection) -> Void)?
+    /// Optional Codex Stop transport. With no handler, the turn ends immediately.
     var onStop: ((StopWait, AnswerConnection) -> Void)?
 
     /// The plugin points at an older copy of the app, so Allow and Deny cannot reach this one.
     @Published private(set) var pluginLost = false
+    /// Claude Code has the plugin, whether or not the switch is on. Until it does, a card that
+    /// waits on the person points the way to put it in.
+    @Published private(set) var pluginInstalled = false
 
     init(directory: URL = AnswerServer.defaultDirectory, now: @escaping () -> Date = Date.init) {
         self.directory = directory
@@ -96,6 +109,9 @@ final class AnswerStore: ObservableObject {
             guard let self else { connection.reply(nil); return }
             let id = self.add(ask) { connection.reply($0) }
             connection.onClose = { [weak self] in self?.withdraw(id) }
+        } onIntro: { [weak self] request, connection in
+            guard let handler = self?.onIntro else { connection.reply(nil); return }
+            handler(request, connection)
         } onStop: { [weak self] stop, connection in
             guard let handler = self?.onStop else { connection.reply(nil); return }
             handler(stop, connection)
@@ -109,11 +125,25 @@ final class AnswerStore: ObservableObject {
         }
     }
 
-    /// Looks again whether the plugin points here. Only while the switch is on: off, nobody
-    /// expects Allow and Deny in the notch.
-    func checkPlugin(registry: URL = PluginPlace.registry, plugin: URL = PluginPlace.here) {
+    /// Looks again whether the plugin is in, and whether it points here. The second only while
+    /// the switch is on: off, nobody expects Allow and Deny in the notch.
+    func checkPlugin(registry: URL = PluginPlace.registry, plugin: URL = PluginPlace.here, installedList: URL = PluginPlace.installedList) {
         let lost = server != nil && PluginPlace.lost(try? Data(contentsOf: registry), plugin: plugin)
         if lost != pluginLost { pluginLost = lost }
+        let installed = PluginPlace.installed(try? Data(contentsOf: installedList))
+        if installed != pluginInstalled { pluginInstalled = installed }
+    }
+
+    /// The switch and the plugin, tied together. The switch opens and shuts the socket. A plugin put
+    /// in since the app started, by Install or by the command run in a terminal, turns the switch on;
+    /// one already in at launch does not: with the switch off, the person switched it off.
+    func follow(_ settings: Settings, installedList: URL = PluginPlace.installedList) -> Set<AnyCancellable> {
+        [settings.$answers.sink { [weak self] on in self?.setEnabled(on); self?.checkPlugin(installedList: installedList) },
+         // A turn of the run loop later. Sent from inside the plugin's own send, the new value is
+         // not stored yet: the switch's sink looked again, found it unchanged, sent again, and so
+         // on until the stack ran out (the test copy, 2026-10-26).
+         $pluginInstalled.dropFirst().filter { $0 }.receive(on: RunLoop.main)
+            .sink { _ in if !settings.answers { settings.answers = true } }]
     }
 
     /// When the buttons last may have moved on screen: a request arrived, left or found its row,
@@ -173,7 +203,18 @@ final class AnswerStore: ObservableObject {
         pending.append(item)
         changedAt = item.receivedAt
         if case .listening = state { state = .listening(lastRequest: item.receivedAt) }
+        if ask.agent != nil, !ask.kind.isAnswerable { release(item.id) }
         return item.id
+    }
+
+    /// Hands a sub-agent's hook no decision, so Claude Code asks in the terminal at once: until
+    /// the hook is done, the terminal shows nothing for it. The request stays, put away.
+    private func release(_ id: UUID) {
+        guard let index = pending.firstIndex(where: { $0.id == id }), let reply = replies[id] else { return }
+        pending[index].hidden = true
+        pending[index].released = true
+        replies[id] = { _ in false }
+        _ = reply(nil)
     }
 
     /// The person's click, with when it was made and when the panel opened. Sends nothing, and
@@ -216,6 +257,7 @@ final class AnswerStore: ObservableObject {
         pending[index].hidden = true
         // Its buttons go, and whatever stood below moves up.
         changedAt = now()
+        if pending[index].ask.agent != nil { release(id) }
         return true
     }
 
@@ -224,15 +266,17 @@ final class AnswerStore: ObservableObject {
         finish(id, with: nil)
     }
 
-    private func finish(_ id: UUID, with body: Data?, outcome: Outcome? = nil) {
-        guard let reply = replies.removeValue(forKey: id) else { return }
+    /// Says whether the hook took what it was handed.
+    @discardableResult
+    private func finish(_ id: UUID, with body: Data?, outcome: Outcome? = nil) -> Bool {
+        guard let reply = replies.removeValue(forKey: id) else { return false }
         movedAt[id] = nil
         let item = pending.first { $0.id == id }
         pending.removeAll { $0.id == id }
         // Whatever stood below moves up into this request's place.
         changedAt = now()
         let delivered = reply(body)
-        guard var outcome, let item else { return }
+        guard var outcome, let item else { return delivered }
         // An answer the hook never took did not count, and the request must not vanish as if it
         // had: the terminal is still the one asking, and the line says so.
         if case .answered = outcome, !delivered { outcome = .notTaken }
@@ -241,6 +285,7 @@ final class AnswerStore: ObservableObject {
         settled.removeAll { $0.session == item.ask.session && $0.row == item.row && $0.outcome != .notTaken }
         settled.append(Settled(id: id, session: item.ask.session, row: item.row, outcome: outcome, tool: item.ask.toolTitle, until: now().addingTimeInterval(Self.settledFor)))
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settledFor + 0.05) { [weak self] in self?.dropSettled() }
+        return delivered
     }
 
     /// The name of a card's transcript file: what a request's `session` is compared with.
@@ -251,6 +296,8 @@ final class AnswerStore: ObservableObject {
     /// Ties each request to the row whose transcript shows the same tool call waiting, and
     /// withdraws a request once that call has its result: it was answered in the terminal.
     func reconcile(with sessions: [SessionCard]) {
+        // Let go, a request has no hook left to end it: it goes when the hook would have given up.
+        for item in pending where item.released && now().timeIntervalSince(item.receivedAt) >= Self.hookLimit { withdraw(item.id) }
         guard !pending.isEmpty else { return }
         var matched = pending
         /// The requests that are over, and whether a result on record proves each was answered.
@@ -352,8 +399,19 @@ final class AnswerStore: ObservableObject {
                 guard let first = requests(forRow: row.id, in: card).map(\.receivedAt).min() else { return row }
                 return AgentRow(id: row.id, info: row.info, status: .needsYou, elapsed: row.elapsed, quietFor: time.timeIntervalSince(first))
             }
+            // Claude Code's record says only that the session waits, and the main row takes it.
+            // With a request under a sub-agent and none under the main row, the wait is that
+            // agent's: the main row reads as its transcript alone says, or the card said it twice.
+            let agentAsks = card.agents.contains { !requests(forRow: $0.id, in: card).isEmpty }
+            func lead(_ row: AgentRow) -> AgentRow {
+                guard agentAsks, row.status == .needsYou, !row.info.asking, requests(forRow: row.id, in: card).isEmpty else { return shown(row) }
+                let last = row.info.lastActivity ?? time
+                let status = TranscriptReader.status(of: row.info, lastActivity: last, now: time)
+                return AgentRow(id: row.id, info: row.info, status: status, elapsed: TranscriptReader.elapsed(of: row.info, lastActivity: last, now: time),
+                                quietFor: status == .done ? 0 : max(0, time.timeIntervalSince(last)), handBackSeenAt: row.handBackSeenAt)
+            }
             var card = card
-            card.main = card.main.map(shown)
+            card.main = card.main.map(lead)
             card.agents = card.agents.map(shown)
             return card
         }

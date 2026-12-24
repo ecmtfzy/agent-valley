@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import CoreServices
 import Foundation
 
@@ -8,6 +9,8 @@ struct TrackedFile: Equatable {
     var offset: UInt64 = 0
     var modified = Date.distantPast
     var metaLoaded = false
+    /// When the person last saw this file's hand-back. Memory only.
+    var seenAt: Date?
 
     /// When the agent last did something. The file's own time stands in until a conversation line carries one.
     var activity: Date { info.lastActivity ?? modified }
@@ -24,14 +27,33 @@ struct AgentRow: Identifiable, Equatable {
     /// Shown as quiet although Claude Code calls it busy: nothing has been written for so long
     /// that nobody can say it works. The line under the row says that much and no more.
     var calledBusy = false
+    /// When the person last saw this row's hand-back.
+    var handBackSeenAt: Date?
+    /// What it ended its turn to wait on, as its step says it: work of its own, which wakes it when done.
+    var waitingOn: String?
+
+    /// Finished and handed something back to its lead.
+    var handsBack: Bool { status == .done && info.handedBackAt != nil }
+
+    /// A hand-back the person has not looked at yet, or one that came again after the look.
+    var awaitsLook: Bool {
+        guard handsBack, let back = info.handedBackAt else { return false }
+        return handBackSeenAt.map { $0 < back } ?? true
+    }
 
     /// Quiet or asking: the person may have to do something before this agent moves again.
     var mayNeedPerson: Bool { status == .quiet || status == .needsYou }
 
     /// The step as the row shows it. While the row waits on the person with no words of its
     /// own, as when Claude Code asks leave to run a command, the step by what it runs: the
-    /// person came to see what is asked. At any other time, by what it is called.
-    var step: String { status == .needsYou && !info.asking && !info.lastStepAsRun.isEmpty ? info.lastStepAsRun : info.lastStep }
+    /// person came to see what is asked. While it works with no call open, where it is headed.
+    /// At any other time, by what it is called.
+    var step: String {
+        if let waitingOn { return waitingOn }
+        if status == .needsYou, !info.asking, !info.lastStepAsRun.isEmpty { return info.lastStepAsRun }
+        if status == .working, info.openTools.isEmpty, !info.thought.isEmpty || !info.lastStep.isEmpty { return info.betweenCalls }
+        return info.lastStep
+    }
 
     /// Waiting on a question it wrote down, which the row can show. A wait Claude Code only
     /// reports, such as a prompt for permission, leaves no words of its own.
@@ -42,7 +64,11 @@ struct AgentRow: Identifiable, Equatable {
     var isStalled: Bool { status == .working && quietFor >= TranscriptReader.quietAfter }
 
     /// What it is doing while it works, by its newest call without a result.
-    var activity: Activity? { status == .working ? Activity(tool: info.openTools.last?.tool) : nil }
+    var activity: Activity? {
+        guard status == .working else { return nil }
+        // A job runs in a terminal of its own, whatever kind it is.
+        return waitingOn == nil ? Activity(tool: info.openTools.last?.tool) : .running
+    }
 }
 
 /// The number on the collapsed bar. Agents that may need the person are their own state: they
@@ -180,9 +206,12 @@ extension SessionCard {
     /// When any agent of the session last did something.
     var movedAt: Date? { rows.compactMap(\.info.lastActivity).max() }
 
-    /// Nothing is working and something is quiet or asking: a session that may have been closed
-    /// with a question up, which would otherwise keep flagging the bar for up to an hour.
-    var canHide: Bool { rows.contains(where: \.mayNeedPerson) && !rows.contains { $0.status == .working } }
+    /// Nothing is working: a session that may have been closed with a question up, which would
+    /// otherwise keep flagging the bar for up to an hour, or an idle one the person is done with.
+    /// Not an idle one with jobs running: it still has work under way.
+    var canHide: Bool {
+        !rows.contains { $0.status == .working } && (rows.contains(where: \.mayNeedPerson) || isIdle && jobs.isEmpty)
+    }
 
     /// The app to send the person to: the session's own, while one of its agents waits on them.
     var goTo: OwnerApp? { rows.contains { $0.status == .needsYou } ? owner : nil }
@@ -214,17 +243,22 @@ extension SessionCard {
 struct SessionList: Equatable {
     var cards: [SessionCard]
     var folded: [SessionCard]
+    /// Cards under a project's line the person has shut, by id: the line stays, they are not drawn.
+    var shut: Set<String> = []
 }
 
 extension SessionList {
     /// The cards the arrow keys walk, in the order drawn: the full cards, and after them the
     /// idle ones while they are unfolded. Unfolded they are cards like the rest, and Return
     /// on one is the only way to its app that needs no pointer.
-    func walked(idleExpanded: Bool) -> [SessionCard] { cards + (idleExpanded ? folded : []) }
+    func walked(idleExpanded: Bool) -> [SessionCard] { drawn + (idleExpanded ? folded : []) }
 
     /// Whether the sessions run in more than one app. Only then does naming a card's app tell
     /// it from the others: the name and the "Go to" button reach the app either way.
-    var showsApps: Bool { Set((cards + folded).compactMap { $0.owner?.name }).count > 1 }
+    var showsApps: Bool { Set((drawn + folded).compactMap { $0.owner?.name }).count > 1 }
+
+    /// The full cards that are drawn: those under a shut project's line are not.
+    var drawn: [SessionCard] { cards.filter { !shut.contains($0.id) } }
 
     /// The first row that needs the person, in the order the list is drawn, and its card:
     /// where every way into the panel leads.
@@ -237,7 +271,7 @@ extension SessionList {
 
     /// The one row that carries the line explaining "quiet": the first quiet one in the list.
     /// The line says the same thing each time, and once is enough.
-    var hintRow: String? { cards.lazy.flatMap(\.rows).first { $0.status == .quiet }?.id }
+    var hintRow: String? { drawn.lazy.flatMap(\.rows).first { $0.status == .quiet }?.id }
 }
 
 /// What a session is doing, for the list that groups by it. In the order the groups are shown.
@@ -315,6 +349,7 @@ final class AgentStore: ObservableObject {
     private let codexRollouts: CodexLiveSessions?
     /// Only genuine hook cards can acquire the Stop-hook message route.
     private var codexHookCardIDs: Set<String> = []
+    private(set) var codexMessageSessions: Set<String> = []
     private let codexRuntime = CodexRuntimeStatus()
     private let codexMetadata = CodexSessionMetadata()
     var codexEnabled: Bool { codexEvents != nil || codexRollouts != nil }
@@ -329,6 +364,9 @@ final class AgentStore: ObservableObject {
     private let processStart: (Int32) -> Date?
     /// The sessions a running Claude Code holds a record of, with when that process started, by session id. Only touched on `queue`.
     private var runningSince: [String: Date] = [:]
+    /// Sessions the SessionStart hook seated whose record has not been read yet, and when: they
+    /// count as busy for a minute, so sessions started together get two people. Only on `queue`.
+    private var introducedAt: [String: Date] = [:]
     /// Whether the sessions folder could be listed. A Claude Code that keeps no records has none; one that removed its last record on exit has the folder, empty. Only touched on `queue`.
     private var keepsRecords = false
     /// Who sits in which session. Only touched on `queue`.
@@ -336,20 +374,17 @@ final class AgentStore: ObservableObject {
     /// Where the roster is kept, or nil to keep it in memory only.
     private let rosterFile: URL?
     private let owner: (Int32) -> OwnerApp?
+    /// Whether the terminal a Claude Code process runs in can draw the name tags, so the notes can hand them over.
+    private let drawsTags: (CrewIntroRequest) -> Bool
     /// Finds the tab of a session's process in its app.
     private let tab: (Int32, OwnerApp) -> TabPlace?
     /// Whether the person has asked for a click to reach a session's own tab. While they have
-    /// not, no card is given one; the send route still looks up its own, with no Apple event.
-    /// Only touched on `queue`.
+    /// not, no card is given one. Only touched on `queue`.
     private var tabs = false
     /// The app each live session runs in, by session id.
     private(set) var owners: [String: OwnerApp] = [:]
     /// The app found for each Claude Code process, by pid and when the process began. Only touched on `queue`.
-    private var owned: [Int32: (startedAt: Date, app: OwnerApp, route: SendRoute)] = [:]
-    /// The way each live session can be told something, by session id. Only touched on `queue`.
-    private var reachNow: [String: SessionReach] = [:]
-    /// The same, handed to the main thread.
-    @Published private(set) var reach: [String: SessionReach] = [:]
+    private var owned: [Int32: (startedAt: Date, app: OwnerApp)] = [:]
     private let queue = DispatchQueue(label: "agent-valley.store")
     private var stream: FSEventStreamRef?
     private var timer: DispatchSourceTimer?
@@ -358,6 +393,20 @@ final class AgentStore: ObservableObject {
     private var scanned = false
     /// How long a finished session or agent stays on screen. Only touched on `queue`.
     private var visibleFor = AgentStore.defaultVisibleFor
+    /// Hand-backs older than this launch are not news.
+    private let launchedAt = Date()
+    /// Every hand-back kept for good, and when each was last seen. Nil when the database would not open.
+    let library: LibraryStore?
+    /// The seen marks the library held when first asked, kept current by `saw`. Only touched on `queue`.
+    private lazy var marks: [String: Date] = library?.seenMarks() ?? [:]
+    /// The sub-agent folders whose git place the library was given this run. Only touched on `queue`.
+    private var learned = Set<String>()
+    /// Folders to the checkout git named for each, while it stood. Only touched on `queue`.
+    private lazy var checkoutOf: [String: String] = library?.places().checkouts ?? [:]
+    /// When the library was last told the app is running. Only touched on `queue`.
+    private var aliveAt = Date.distantPast
+    /// The launch's catch-up has run. Until then no stamp: a quit mid catch-up must not skip what it had left to read.
+    private var caughtUp = false
 
     init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects"),
          visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
@@ -367,10 +416,14 @@ final class AgentStore: ObservableObject {
          tab: @escaping (Int32, OwnerApp) -> TabPlace? = AgentStore.tabPlace(ofProcess:in:),
          roster: URL? = nil,
          codexEvents: URL? = nil,
-         codexRollouts: CodexLiveRollouts? = nil) {
+         codexRollouts: CodexLiveRollouts? = nil,
+         library: LibraryStore? = nil,
+         drawsTags: @escaping (CrewIntroRequest) -> Bool = { AgentStore.terminalDrawsTags($0) }) {
+        self.library = library
         self.codexEvents = codexEvents.map { CodexEventStore(path: $0.path) }
         self.codexRollouts = codexRollouts.map(CodexLiveSessions.init(reader:))
         self.rosterFile = roster
+        self.drawsTags = drawsTags
         self.roster = roster.map(Roster.load) ?? Roster()
         self.owner = owner
         self.tab = tab
@@ -407,6 +460,22 @@ final class AgentStore: ObservableObject {
         self.timer = timer
     }
 
+    /// The person has looked at the hand-backs of these rows (file paths). `then` runs on the main
+    /// thread once the library has it too, for a page that reads the library again.
+    func saw(_ ids: Set<String>, at time: Date, then: (() -> Void)? = nil) {
+        // Each look and each rest on a pinned panel calls this, mostly with nothing seen.
+        guard !ids.isEmpty else { return }
+        queue.async { [self] in
+            for id in ids {
+                files[id]?.seenAt = time
+                marks[id] = max(marks[id] ?? .distantPast, time)
+            }
+            library?.saw(agents: ids, at: time)
+            publish()
+            if let then { DispatchQueue.main.async(execute: then) }
+        }
+    }
+
     /// Applies the "Keep finished for" setting. The folder is walked again only once it is being
     /// watched and the window has grown; before that, `start` does the first walk.
     func setVisibleFor(_ seconds: TimeInterval) {
@@ -431,7 +500,7 @@ final class AgentStore: ObservableObject {
         for (pid, known) in owned {
             var app = known.app
             app.tab = on ? tab(pid, app) : nil
-            owned[pid] = (known.startedAt, app, known.route)
+            owned[pid] = (known.startedAt, app)
         }
     }
 
@@ -469,6 +538,12 @@ final class AgentStore: ObservableObject {
     /// How long the longest of the waits on the person has run, nil with nobody waiting.
     static func longestWait(_ sessions: [SessionCard]) -> TimeInterval? {
         sessions.flatMap(\.rows).filter { $0.status == .needsYou }.map(\.quietFor).max()
+    }
+
+    /// The row that started waiting last, with its card: the one the island's alert is about.
+    static func newestWait(_ sessions: [SessionCard]) -> (card: SessionCard, row: AgentRow)? {
+        sessions.flatMap { card in card.rows.filter { $0.status == .needsYou }.map { (card: card, row: $0) } }
+            .min { $0.row.quietFor < $1.row.quietFor }
     }
 
     /// How many rows wait on the person in each session that has any.
@@ -516,21 +591,30 @@ final class AgentStore: ObservableObject {
     }
 
     /// The sessions the person has put away, so the panel can say so and bring them back: one
-    /// that waits on the person does not move by itself.
+    /// that waits on the person does not move by itself. An idle one is cleared, not listed:
+    /// nothing in it waits to be brought back.
     static func putAway(_ sessions: [SessionCard], hidden: [String: Date]) -> [SessionCard] {
-        sessions.filter { isAway($0, hidden: hidden) }
+        sessions.filter { isAway($0, hidden: hidden) && !$0.isIdle }
     }
 
     /// `keeping`: sessions, by the name of their transcript, that keep their card although
     /// idle. Each has a line on it that says how a request ended, and a folded card has no
     /// place for it.
-    static func arrange(_ sessions: [SessionCard], idle: IdleSessions, keeping: Set<String> = []) -> SessionList {
+    /// `shut`: the projects, by `projectKey`, whose line the person has clicked shut.
+    static func arrange(_ sessions: [SessionCard], idle: IdleSessions, keeping: Set<String> = [], shut projects: Set<String> = []) -> SessionList {
         func folds(_ card: SessionCard) -> Bool { card.isIdle && card.jobs.isEmpty && !keeping.contains(AnswerStore.sessionID(of: card)) }
+        var list: SessionList
         switch idle {
-        case .show: return SessionList(cards: sessions, folded: [])
-        case .hide: return SessionList(cards: sessions.filter { !folds($0) }, folded: [])
-        case .fold: return SessionList(cards: sessions.filter { !folds($0) }, folded: sessions.filter(folds))
+        case .show: list = SessionList(cards: sessions, folded: [])
+        case .hide: list = SessionList(cards: sessions.filter { !folds($0) }, folded: [])
+        case .fold: list = SessionList(cards: sessions.filter { !folds($0) }, folded: sessions.filter(folds))
         }
+        // A shut project never hides what needs the person. One session alone has no line, and
+        // so nothing to open it again with: it is never shut.
+        if list.cards.count + list.folded.count >= 2 {
+            list.shut = Set(list.cards.filter { projects.contains($0.projectKey) && $0.group != .needsYou }.map(\.id))
+        }
+        return list
     }
 
     /// The sessions in the order the panel lists them. By project, each project's sessions
@@ -611,8 +695,14 @@ final class AgentStore: ObservableObject {
             files[path] = nil
             return
         }
-        var file = files[path] ?? TrackedFile(session: session, isMain: isMain)
-        if size < file.offset { file = TrackedFile(session: session, isMain: isMain) }
+        func fresh() -> TrackedFile {
+            var file = TrackedFile(session: session, isMain: isMain)
+            file.seenAt = marks[path]
+            return file
+        }
+        var file = files[path] ?? fresh()
+        if size < file.offset { file = fresh() }
+        let titled = file.info.title
         file.modified = modified
         // ponytail: the first read parses the whole transcript, a piece at a time; seek to a tail
         // window if a huge main transcript ever makes launch slow.
@@ -629,7 +719,20 @@ final class AgentStore: ObservableObject {
             // A meta file caught half-written is read again on the next event.
             file.metaLoaded = TranscriptReader.applyMeta(meta, to: &file.info)
         }
-        files[path] = file
+        var held = false
+        if let library {
+            let book = (session as NSString).lastPathComponent
+            if isMain {
+                if !file.info.title.isEmpty, file.info.title != titled { library.title(session: book, file.info.title) }
+            } else if !file.info.records.isEmpty {
+                // A write that fails keeps them for the next read to try again.
+                held = !library.add(Chapter.from(file.info, agent: path, session: book))
+                // Asked while the folder stands: a worktree removed later still sits on its checkout's shelf.
+                if !held, learned.insert(file.info.cwd).inserted { library.learn(gitFolder: file.info.cwd) }
+            }
+        }
+        if !held { file.info.records = [] }
+        files[path] = HandBack.seenBeforeLaunch(file, launchedAt: library?.since ?? launchedAt)
         // A subagent can keep writing long after its parent's last write; the card header needs the parent.
         if !isMain, files[session + ".jsonl"] == nil { ingest(path: session + ".jsonl") }
     }
@@ -671,20 +774,6 @@ final class AgentStore: ObservableObject {
         info(ofProcess: pid).flatMap(ttyPath)
     }
 
-    /// Terminal, process groups and start time of a process from one reading, or nil when no
-    /// such process is running.
-    static func facts(ofProcess pid: Int32) -> ProcessFacts? {
-        guard let info = info(ofProcess: pid) else { return nil }
-        return ProcessFacts(tty: ttyPath(info), group: info.kp_eproc.e_pgid, ttyGroup: info.kp_eproc.e_tpgid, startedAt: startDate(info))
-    }
-
-    /// Whether the record a pid holds says its session waits on the person, read from disk now:
-    /// the store's own reading can be a second old, and a prompt may have opened since.
-    static func recordWaitsOnPerson(pid: Int32, sessions folder: String) -> Bool {
-        guard let data = FileManager.default.contents(atPath: folder + "/\(pid).json") else { return false }
-        return SessionRecords.parse(data)?.state.activity == .waiting
-    }
-
     /// Reads Claude Code's own record of each live session. Only files named `<pid>.json` are opened.
     // ponytail: read on the one-second tick, a handful of small files; watch the folder if it ever shows in a profile.
     func readSessions() {
@@ -708,39 +797,29 @@ final class AgentStore: ObservableObject {
         // new session id, and exit removes it or leaves it to a dead pid. Its transcript can stop
         // mid-turn, and would read as at work for ten minutes, the bar's mascot standing for it.
         // Idle until a record holds it again. A record still there that can't be read says
-        // nothing, as before: it may be a state this app does not know yet.
+        // nothing, as before; one with a status this app does not know yet holds it, saying nothing of it.
         // ponytail: grows by one id per session closed while the app runs; a restart clears it.
         let unread = Set(names.filter { read[$0] == nil }.compactMap { last[$0]?.record.sessionId })
-        let gone = Set(states.keys).subtracting(live.keys).subtracting(unread).map { ($0, SessionState(activity: .idle)) }
-        states = live.mapValues(\.state).merging(gone) { held, _ in held }
+        // Live a read ago counts too: a session whose status was not known has no state to lose.
+        let gone = Set(states.keys).union(runningSince.keys).subtracting(live.keys).subtracting(unread).map { ($0, SessionState(activity: .idle)) }
+        states = live.compactMapValues(\.state).merging(gone) { held, _ in held }
         runningSince = live.mapValues(\.startedAt)
+        // Once its record is read, the record speaks for a session the hook seated.
+        let readAt = Date()
+        introducedAt = introducedAt.filter { live[$0.key] == nil && readAt.timeIntervalSince($0.value) < 60 }
         // A process keeps its ancestors: an app once found is kept, and forgotten with its record.
         // One not found is looked for again, as the app may only be closed for now.
-        var found: [Int32: (startedAt: Date, app: OwnerApp, route: SendRoute)] = [:]
+        var found: [Int32: (startedAt: Date, app: OwnerApp)] = [:]
         for record in live.values {
             if let known = owned[record.pid], known.startedAt == record.startedAt {
                 found[record.pid] = known
             } else if var app = owner(record.pid) {
                 if tabs { app.tab = tab(record.pid, app) }
-                // The route's own tab lookup does not depend on the setting: it sends no Apple event.
-                let route = SendRoute.route(bundleID: Bundle(url: app.bundle)?.bundleIdentifier,
-                                            environment: { Self.environmentValue($0, ofProcess: record.pid) },
-                                            tab: { [app] in self.tab(record.pid, app) })
-                found[record.pid] = (record.startedAt, app, route)
+                found[record.pid] = (record.startedAt, app)
             }
         }
         owned = found
         owners = live.compactMapValues { found[$0.pid]?.app }
-        // An app not found is the stop hook's, and looked for again on the next read. The process
-        // carries the kernel's start time, which the tab guard compares: the record's own is a
-        // second or two later.
-        reachNow = live.compactMapValues { record in
-            processStart(record.pid).map {
-                SessionReach(process: SessionProcess(pid: record.pid, startedAt: $0),
-                             route: found[record.pid]?.route ?? .stopHook,
-                             waitingOnPerson: record.state.activity == .waiting)
-            }
-        }
     }
 
     /// The record states for the transcripts they speak for, keyed like `TrackedFile.session`.
@@ -773,7 +852,7 @@ final class AgentStore: ObservableObject {
     /// anything in its session is fresh. `visibleFor` is for agents that have finished; one still
     /// in the middle of a turn keeps at least the default window, or a long command would hide it.
     static func visible(_ files: [String: TrackedFile], now: Date, visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
-                        claimed: [String: SessionState] = [:], holding: Set<String> = []) -> [String: TrackedFile] {
+                        claimed: [String: SessionState] = [:], holding: Set<String> = [], waiting: Set<String> = []) -> [String: TrackedFile] {
         // A file with no conversation line is not an agent anyone ran: some other program's
         // file under the folder, a stub Claude Code left behind, or one cut off before its first
         // line ended. Its own time used to stand in, and each such file was listed as an agent
@@ -785,9 +864,17 @@ final class AgentStore: ObservableObject {
             // ponytail: a suspended Claude Code keeps saying busy, so its card stays until `forget` drops it after a day.
             if $0.value.isMain, holding.contains($0.value.session) { return true }
             if $0.value.isMain, let activity = claimed[$0.value.session]?.activity, activity != .idle { return true }
+            // A sub-agent waiting on a job of its own is at work, however long the job runs.
+            if waiting.contains($0.key) { return true }
             let info = $0.value.info
+            // A hand-back nobody looked at stays for a day, past the keep setting; a seen one counts the keep setting from the look.
+            var last = $0.value.activity
+            if !$0.value.isMain, info.finished, let back = info.handedBackAt {
+                if let seen = $0.value.seenAt, seen >= back { last = max(last, seen) }
+                else if now.timeIntervalSince(back) < HandBack.hold { return true }
+            }
             let midTurn = max(visibleFor, info.asking ? askingVisibleFor : defaultVisibleFor)
-            return now.timeIntervalSince($0.value.activity) < (info.finished ? visibleFor : midTurn)
+            return now.timeIntervalSince(last) < (info.finished ? visibleFor : midTurn)
         }
         let alive = Set(fresh.values.map(\.session))
         return files.filter { $0.value.isMain ? alive.contains($0.value.session) : fresh[$0.key] != nil }
@@ -817,6 +904,12 @@ final class AgentStore: ObservableObject {
     /// way up, the checkout that folder, or for a worktree the checkout its `.git` file names.
     /// nil when there is no `.git`, or one that is neither a folder nor a plain file that says
     /// where its repository is. Read as `isWorktree` reads it.
+    /// The git place a session in `cwd` counts as, or nil when it is in none. A home folder kept
+    /// in git, for its settings, is no project. The card and the SessionStart hook both ask this.
+    static func projectPlace(of cwd: String, home: String, git: (String) -> GitPlace?) -> GitPlace? {
+        cwd.isEmpty ? nil : git(cwd).flatMap { $0.checkout == home ? nil : $0 }
+    }
+
     static func gitPlace(of folder: String) -> GitPlace? {
         guard folder.hasPrefix("/") else { return nil }
         var url = URL(fileURLWithPath: folder)
@@ -859,25 +952,56 @@ final class AgentStore: ObservableObject {
     static func cards(from files: [String: TrackedFile], now: Date, visibleFor: TimeInterval = AgentStore.defaultVisibleFor,
                       states: [String: SessionState] = [:], owners: [String: OwnerApp] = [:],
                       worktree: (String) -> Bool = { _ in false }, home: String = NSHomeDirectory(),
-                      git: (String) -> GitPlace? = { _ in nil }, running: [String: Date]? = nil) -> [SessionCard] {
+                      git: (String) -> GitPlace? = { _ in nil }, exists: (String) -> Bool = { _ in true },
+                      running: [String: Date]? = nil) -> [SessionCard] {
         let claimed = claims(states, files: files)
         let jobs = BackgroundJobs.bySession(files, now: now, running: running)
         let holding = Set(jobs.filter { !$0.value.isEmpty }.keys)
-        let withoutJobs = Set(visible(files, now: now, visibleFor: visibleFor, claimed: claimed).values.map(\.session))
+        // A sub-agent that ended its turn with work of its own still running has not handed back:
+        // Claude Code says so in its lead's file, and wakes it when the work ends. Until it answers
+        // again, or Claude Code says it finished. After as long as a job is taken for one left
+        // running on purpose, it is done, and in a closed session nobody wakes it.
+        let told = Dictionary(files.values.filter(\.isMain).map { ($0.session, $0.info.waitingAgents) }, uniquingKeysWith: { $0.merging($1, uniquingKeysWith: max) })
+        func isWaiting(_ path: String, _ file: TrackedFile) -> Bool {
+            let agent = String(((path as NSString).lastPathComponent as NSString).deletingPathExtension.dropFirst("agent-".count))
+            guard !file.isMain, let since = told[file.session]?[agent] else { return false }
+            return now.timeIntervalSince(since) < BackgroundJobs.longAfter
+                && (file.info.handedBackAt ?? .distantPast) <= since
+                && running.map({ $0[(file.session as NSString).lastPathComponent] != nil }) ?? true
+        }
+        func waitingOn(_ file: TrackedFile) -> String {
+            guard let job = jobs[file.session]?.first(where: { job in file.info.jobs.contains { $0.id == job.id } }) else {
+                return "Waiting on its background work"
+            }
+            return "Waiting on " + (job.name.isEmpty ? (job.kind == .shell ? "a shell" : "a monitor") : job.name)
+        }
+        let waiting = Set(files.filter { isWaiting($0.key, $0.value) }.keys)
+        let withoutJobs = Set(visible(files, now: now, visibleFor: visibleFor, claimed: claimed, waiting: waiting).values.map(\.session))
+        // A hand-back a day old counts as seen, even when its card is still listed for other reasons.
+        func seen(_ file: TrackedFile) -> Date? {
+            if let back = file.info.handedBackAt, file.seenAt.map({ $0 < back }) ?? true, now.timeIntervalSince(back) >= HandBack.hold { return back }
+            return file.seenAt
+        }
         func row(_ path: String, _ file: TrackedFile) -> AgentRow {
             let state = signal(for: file, in: claimed)
-            let status = TranscriptReader.status(of: file.info, lastActivity: file.activity, now: now, session: state?.activity)
+            let waits = isWaiting(path, file)
+            // Still idle after its interim words; once woken it shows its own steps.
+            let asleep = waits && file.info.finished
+            let status = TranscriptReader.status(of: file.info, lastActivity: file.activity, now: now, session: state?.activity, waits: waits)
             // A waiting record says since when; the transcript only knows its last line.
             let since = state?.activity == .waiting ? state?.since ?? file.activity : file.activity
             return AgentRow(
                 id: path,
                 info: file.info,
                 status: status,
-                elapsed: TranscriptReader.elapsed(of: file.info, lastActivity: file.activity, now: now, session: state?.activity),
-                quietFor: status == .done ? 0 : max(0, now.timeIntervalSince(since))
+                elapsed: TranscriptReader.elapsed(of: file.info, lastActivity: file.activity, now: now, session: state?.activity, waits: waits),
+                // Waiting on a job is no silence: nothing is due from it until the job ends.
+                quietFor: status == .done || asleep ? 0 : max(0, now.timeIntervalSince(since)),
+                handBackSeenAt: seen(file),
+                waitingOn: asleep ? waitingOn(file) : nil
             )
         }
-        return Dictionary(grouping: visible(files, now: now, visibleFor: visibleFor, claimed: claimed, holding: holding), by: { $0.value.session })
+        return Dictionary(grouping: visible(files, now: now, visibleFor: visibleFor, claimed: claimed, holding: holding, waiting: waiting), by: { $0.value.session })
             .compactMap { session, entries -> SessionCard? in
                 let main = entries.first { $0.value.isMain }
                 let subs = entries.filter { !$0.value.isMain }.sorted {
@@ -891,10 +1015,14 @@ final class AgentStore: ObservableObject {
                 let project = TranscriptReader.clipped((source.cwd as NSString).lastPathComponent)
                 // By the checkout's own folder while it is there to ask; by the path alone, as
                 // History names it, once it is gone.
-                // A home folder kept in git, for its settings, is no project.
-                let place = source.cwd.isEmpty ? nil : git(source.cwd).flatMap { $0.checkout == home ? nil : $0 }
+                let place = projectPlace(of: source.cwd, home: home, git: git)
                 let repo = source.cwd.isEmpty ? "" : place.map { TranscriptReader.clipped(($0.checkout as NSString).lastPathComponent) }
                     ?? Projects.name(of: source.cwd, home: home)
+                let closed = running.map { $0[(session as NSString).lastPathComponent] == nil } ?? false
+                // Closed, in a folder since deleted, as a workspace removed with its session: nothing
+                // is left to come back to. Not even an unread hand-back holds it: the library keeps
+                // those only while the folder stands.
+                if closed, !source.cwd.isEmpty, !exists(source.cwd) { return nil }
                 return SessionCard(
                     id: session,
                     project: project.isEmpty ? "Claude Code" : project,
@@ -910,7 +1038,7 @@ final class AgentStore: ObservableObject {
                     git: place,
                     jobs: jobs[session] ?? [],
                     onlyForJobs: !withoutJobs.contains(session),
-                    closed: running.map { $0[(session as NSString).lastPathComponent] == nil } ?? false
+                    closed: closed
                 ).asShown
             }
             // By start, newest first: the order holds still while agents work.
@@ -923,6 +1051,11 @@ final class AgentStore: ObservableObject {
         forget(now: Date())
         readSessions()
         publish()
+        // The next launch reads what was handed back after this, while the app was not running.
+        if let library, caughtUp, Date().timeIntervalSince(aliveAt) >= 60 {
+            aliveAt = Date()
+            library.markAlive(at: aliveAt)
+        }
     }
 
     /// Reads what FSEvents did not report. An append that lands right behind another can go
@@ -975,6 +1108,7 @@ final class AgentStore: ObservableObject {
         let held = Set(runningSince.keys)
         let heldCutoff = now.addingTimeInterval(-Self.forgetAfter)
         let keys: [URLResourceKey] = [.contentModificationDateKey]
+        var walked = Set<String>()
         guard let walker = FileManager.default.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys) else { return }
         for case let url as URL in walker where url.pathExtension == "jsonl" {
             guard let modified = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate else { continue }
@@ -989,6 +1123,26 @@ final class AgentStore: ObservableObject {
             }
             guard modified > cutoff || isHeld else { continue }
             ingest(path: url.path)
+            walked.insert(url.path)
+        }
+        readUnread(now: now, except: walked)
+    }
+
+    /// Reads the files of the hand-backs the library holds unread, as `rescan` does at launch: for
+    /// those the launch's catch-up found after it.
+    func readUnread() {
+        queue.async { [self] in
+            caughtUp = true
+            readUnread(now: Date())
+            publish()
+        }
+    }
+
+    /// A hand-back nobody has opened is news however old its file: the library knows where to look.
+    /// Only called on `queue`.
+    private func readUnread(now: Date, except walked: Set<String> = []) {
+        for path in library?.unseenAgents(since: now.addingTimeInterval(-HandBack.hold)) ?? [] where !walked.contains(path) {
+            ingest(path: path)
         }
     }
 
@@ -1020,8 +1174,8 @@ final class AgentStore: ObservableObject {
     /// The cards as of `now`, from everything the store has read. Only called on `queue`.
     func cards(now: Date) -> [SessionCard] {
         // ponytail: the disk is asked again for every card on every publish, a stat or two each; keep the answers by folder if that ever shows.
-        let claude = Self.cards(from: files, now: now, visibleFor: visibleFor, states: states, owners: owners, worktree: Self.isWorktree, git: Self.gitPlace(of:),
-                    running: keepsRecords ? runningSince : nil)
+        let claude = Self.cards(from: files, now: now, visibleFor: visibleFor, states: states, owners: owners, worktree: Self.isWorktree, git: place(of:),
+                    exists: { FileManager.default.fileExists(atPath: $0) }, running: keepsRecords ? runningSince : nil)
         // Keep terminal rollout evidence beyond display retention: a partial hook stream
         // must not bring a finished card back after its idle row has been hidden.
         let snapshot = codexRollouts?.snapshot(now: now, visibleFor: Self.forgetAfter, excluding: [])
@@ -1040,34 +1194,111 @@ final class AgentStore: ObservableObject {
         return (claude + codexMetadata.enrich(cards: codex + fallback)).sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
     }
 
+    /// Where git says a folder sits; once the folder is gone, where it said while it stood. A
+    /// worktree removed under a listed session keeps the card under its checkout's project.
+    /// Only called on `queue`.
+    private func place(of folder: String) -> GitPlace? {
+        if let place = Self.gitPlace(of: folder) {
+            // Told to the library too, so a relaunch still knows.
+            if checkoutOf.updateValue(place.checkout, forKey: folder) != place.checkout { library?.learn(gitFolder: folder) }
+            return place
+        }
+        guard !FileManager.default.fileExists(atPath: folder) else { return nil }
+        return checkoutOf[folder].map { GitPlace(worktree: folder, checkout: $0) }
+    }
+
+    /// Whether someone is at a session, by id: held by a live record of Claude Code's. A Claude
+    /// Code that keeps no records leaves only the transcripts to go by: one of `listed` still at work.
+    /// Only called on `queue`.
+    private func busy(_ listed: [SessionCard]) -> (String) -> Bool {
+        let byRecords = !records.isEmpty
+        let atWork = Set(listed.filter { !$0.isIdle }.map(AnswerStore.sessionID(of:)))
+        let codexPresent = Set(listed.filter { $0.id.hasPrefix("codex-") && !$0.closed }.map(AnswerStore.sessionID(of:)))
+        return { [runningSince] in
+            codexPresent.contains($0) || (byRecords ? runningSince[$0] != nil : atWork.contains($0))
+        }
+    }
+
+    /// For the plugin's SessionStart and SubagentStart hooks: seats a session Claude Code is
+    /// starting and tells it who it is, or tells a sub-agent of an introduced session who it and
+    /// its lead are. `reply` gets the hook's output, or nil for none, on the main thread.
+    /// `names` is the Crew names setting: off, a sub-agent still gets the In short request.
+    /// `tags`: whether the person has the name tags switched on.
+    func introduce(_ request: CrewIntroRequest, names: Bool = true, tags: Bool = true, reply: @escaping (Data?) -> Void) {
+        queue.async { [self] in
+            let body = introduction(request, names: names, tags: tags, now: Date())
+            DispatchQueue.main.async { reply(body) }
+        }
+    }
+
+    /// Whether the terminal the request's Claude Code runs in can draw the name tags: the font
+    /// `crew install` put in place is this app's, the terminal opened after it did and, in
+    /// Ghostty, the config has our font line, as the status line asks before it draws the newest faces.
+    // ponytail: the app's own XDG_CONFIG_HOME, not the terminal's: a Ghostty config kept there reads as no font line, so plain names. Send it in the hook too if anyone keeps one there.
+    // ponytail: inside tmux TERM_PROGRAM is "tmux", so a Ghostty without our line under it still gets tags, and a tmux server started after the font counts as a new terminal; ask tmux for its client's terminal if that bites.
+    static func terminalDrawsTags(_ request: CrewIntroRequest, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                  bundled: URL = CrewCommand.bundledFont) -> Bool {
+        guard let claude = request.pid else { return false }
+        return CrewSetup.drawsThingsInHand(home: home, environment: request.terminal.map { ["TERM_PROGRAM": $0] } ?? [:],
+                                           bundled: bundled, terminalStart: CrewCommand.terminalStart(of: claude))
+    }
+
+    private func introduction(_ request: CrewIntroRequest, names: Bool, tags withTags: Bool, now: Date) -> Data? {
+        switch request.event {
+        case "SessionStart":
+            guard !request.cwd.isEmpty else { return nil }
+            // A worktree sits at its checkout's desk, as its card will.
+            let project = Self.projectPlace(of: request.cwd, home: NSHomeDirectory(), git: Self.gitPlace(of:))?.checkout ?? request.cwd
+            // After /clear this terminal's record may still name the session it ran until now:
+            // that one has let go of its seat.
+            let released = request.pid.flatMap { pid in records.values.first { $0.record.pid == pid }?.record.sessionId }
+            let held = busy(cards(now: now))
+            let before = roster
+            // ponytail: a session seated here counts as busy for a minute or until its record is read, so sessions started together get two people; ask the records directly if that ever misfires.
+            let fresh = introducedAt
+            let look = roster.seat(session: request.session, project: project, busy: { id in
+                id != released && (held(id) || fresh[id].map { now.timeIntervalSince($0) < 60 } ?? false)
+            }, now: now)
+            if runningSince[request.session] == nil { introducedAt[request.session] = now }
+            roster.markNamed(request.session)
+            if roster != before, let rosterFile { try? roster.save(rosterFile) }
+            // The terminal's status line gets the face before the first prompt.
+            publish()
+            let tags = withTags && drawsTags(request) ? CrewIntro.tags(lead: look) : [:]
+            return CrewIntro.body(event: request.event, note: CrewIntro.leadNote(Crew.lead(look), tags: tags))
+        case "SubagentStart":
+            // A lead that was never told its name would hear it first from its sub-agent.
+            guard names, let seat = roster.seats[request.session], seat.named == true else {
+                return CrewIntro.body(event: request.event, note: CrewIntro.inShortNote)
+            }
+            let tags = withTags && drawsTags(request) ? CrewIntro.tags(sub: request.agentType, lead: seat.look) : [:]
+            let note = CrewIntro.subNote(Crew.sub(type: request.agentType), lead: Crew.lead(seat.look), tags: tags)
+            return CrewIntro.body(event: request.event, note: note + "\n\n" + CrewIntro.inShortNote)
+        default:
+            return nil
+        }
+    }
+
     /// Hands the cards to the main thread. Only called on `queue`, and by tests.
     func publish() {
         let now = Date()
-        // Someone is at a session Claude Code runs. A Claude Code that keeps no records leaves
-        // only the transcripts to go by: someone is at a session still at work.
-        let byRecords = !records.isEmpty
+        // Someone is at a session Claude Code runs.
         let listed = cards(now: now)
-        let atWork = Set(listed.filter { !$0.isIdle }.map(AnswerStore.sessionID(of:)))
-        let codexPresent = Set(listed.filter { $0.id.hasPrefix("codex-") && !$0.closed }.map(AnswerStore.sessionID(of:)))
         let before = roster
-        let cards = roster.seat(listed, busy: { [runningSince] in
-            codexPresent.contains($0) || (byRecords ? runningSince[$0] != nil : atWork.contains($0))
-        }, now: now)
+        let cards = roster.seat(listed, busy: busy(listed), now: now)
         if roster != before, let rosterFile { try? roster.save(rosterFile) }
         let looks = roster.looks
         let missing = !codexEnabled && !FileManager.default.fileExists(atPath: root)
         let scanned = scanned
-        var reach = reachNow
-        for card in cards where card.id.hasPrefix("codex-") && !card.closed
-            && codexHookCardIDs.contains(card.id)
-            && card.owner != nil && codexMetadata.canReceiveMessages(for: card.id) {
-            reach[AnswerStore.sessionID(of: card)] = SessionReach(
-                process: nil, route: .stopHook,
-                waitingOnPerson: card.rows.contains { $0.status == .needsYou })
-        }
+        let messageSessions = Set(cards.compactMap { card -> String? in
+            guard !card.closed, codexHookCardIDs.contains(card.id), card.owner != nil,
+                  codexMetadata.canReceiveMessages(for: card.id),
+                  !card.rows.contains(where: { $0.status == .needsYou }) else { return nil }
+            return AnswerStore.sessionID(of: card)
+        })
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if self.reach != reach { self.reach = reach }
+            self.codexMessageSessions = messageSessions
             if self.sessions != cards { self.sessions = cards }
             if self.looks != looks { self.looks = looks }
             if self.rootMissing != missing { self.rootMissing = missing }

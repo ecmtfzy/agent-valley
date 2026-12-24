@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import XCTest
 @testable import AgentValley
 
@@ -12,34 +13,70 @@ final class CrewLineTests: XCTestCase {
         s.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
     }
 
-    func lines(_ columns: Int, plan: String? = "Max 20x") -> [String] {
-        plain(CrewLine.status(input, columns: columns, plan: plan, look: LeadLook(), now: now)).components(separatedBy: "\n")
+    /// Without the new font unless asked: the plan as quiet text, the bars as lines.
+    func lines(_ columns: Int, plan: String? = "Max 20x", newFont: Bool = false) -> [String] {
+        plain(CrewLine.status(input, columns: columns, plan: plan, look: LeadLook(), newFont: newFont, now: now)).components(separatedBy: "\n")
     }
 
-    func testTheTopLineIsTheLeadModelAndPlan() {
-        let lines = lines(102)
-        XCTAssertEqual(lines[0], "\u{3F015}  Opus 5.5 · Max 20x")
-        XCTAssertEqual(lines[1], "context ━━━━━━━━━━ 22% 220k/1.0m  │  5h ━━━━━━━━━━ 6% ↻ 2h 42m  │  7d ━━━━━━━━━━ 70% ↻ 2d 15h")
+    /// The context meter after the model, with the font's round bar or with lines.
+    func context(_ newFont: Bool) -> String {
+        " · context " + (newFont ? CrewFont.Bar.text(22) : "━━━━━━━━━━") + " 22% 220k/1.0m"
     }
 
-    func testNoPlanDropsTheDot() {
-        XCTAssertEqual(lines(98, plan: nil)[0], "\u{3F015}  Opus 5.5")
-    }
-
-    func testNoModelKeepsFaceAndPlan() {
+    // With the font, a plan it has a badge for wears it, as in the panel, and the limits are rings.
+    func testTheFontDrawsThePlanBadgeAndRoundBars() {
+        let ultra = lines(102, plan: "Ultra", newFont: true)
+        XCTAssertEqual(ultra[0], "\u{3F015}  Opus 5.5" + context(true))
+        XCTAssertTrue(ultra[1].hasPrefix(plain(CrewFont.Badge.ultra.text) + "  5h " + CrewFont.Bar.text(6) + " 6%"), ultra[1])
+        XCTAssertFalse(ultra.joined().contains("━"))
+        // A name the font has no badge for stays quiet text.
+        XCTAssertTrue(lines(102, plan: "Max 20x", newFont: true)[1].hasPrefix("Max 20x  5h "))
+        // With no limits the badge stays on top, after the model.
+        input["rate_limits"] = nil
+        XCTAssertEqual(lines(102, plan: "Ultra", newFont: true), ["\u{3F015}  Opus 5.5  " + plain(CrewFont.Badge.ultra.text) + context(true)])
         input["model"] = nil
-        XCTAssertEqual(lines(98)[0], "\u{3F015}  Max 20x")
-        XCTAssertEqual(lines(98, plan: nil)[0], "\u{3F015}")
+        XCTAssertEqual(lines(102, plan: "Pro", newFont: true)[0], "\u{3F015}  " + plain(CrewFont.Badge.pro.text) + context(true))
     }
 
+    // iTerm takes the badge's solid set, so no hairline shows between its parts.
+    func testITermTakesTheSolidBadge() {
+        let row = plain(CrewLine.status(input, columns: 102, plan: "Ultra", look: LeadLook(), solidBadge: true, now: now))
+        XCTAssertTrue(row.contains(CrewFont.Badge.ultra.text(solid: true)), row)
+        XCTAssertFalse(row.contains(CrewFont.Badge.ultra.text), row)
+    }
+
+    // On top this session, as its card in the panel; below the plan and its limits, as the status row.
+    func testTheTopLineIsTheSessionAndTheNextThePlan() {
+        let lines = lines(102)
+        XCTAssertEqual(lines[0], "\u{3F015}  Opus 5.5" + context(false))
+        XCTAssertEqual(lines[1], "Max 20x  5h ━━━━━━━━━━ 6% ↻ 2h 42m  │  7d ━━━━━━━━━━ 70% ↻ 2d 15h")
+    }
+
+    func testNoPlanLeavesTheLimits() {
+        XCTAssertEqual(lines(98, plan: nil)[1], "5h ━━━━━━━━━━ 6% ↻ 2h 42m  │  7d ━━━━━━━━━━ 70% ↻ 2d 15h")
+    }
+
+    func testNoModelKeepsFaceAndContext() {
+        input["model"] = nil
+        XCTAssertEqual(lines(98)[0], "\u{3F015}  context ━━━━━━━━━━ 22% 220k/1.0m")
+        input["context_window"] = nil
+        XCTAssertEqual(lines(98)[0], "\u{3F015}")
+        input["rate_limits"] = nil
+        XCTAssertEqual(lines(98), ["\u{3F015}  Max 20x"])
+    }
+
+    // The longer line sets the layout: the plan's, 65 cells at the widest, then 59, 55 and 51.
     func testTheLayoutShrinksToFit() {
         func bottom(_ columns: Int) -> String { lines(columns)[1] }
-        XCTAssertTrue(bottom(102).contains("  │  ") && bottom(102).contains("━━━━━━━━━━"))
-        XCTAssertTrue(bottom(101).contains(" │ ") && !bottom(101).contains("  │  ") && bottom(101).contains("━━━━━━━━ ") && !bottom(101).contains("━━━━━━━━━"))
-        XCTAssertTrue(bottom(91).contains("220k/1.0m") && bottom(91).contains("━━━━━━ ") && !bottom(91).contains("━━━━━━━"))
-        XCTAssertFalse(bottom(85).contains("220k")); XCTAssertTrue(bottom(85).contains("━━━━━━ "))
-        XCTAssertTrue(bottom(75).contains("━━━━ ") && !bottom(75).contains("━━━━━"))
-        for columns in [102, 101, 91, 85, 75] { XCTAssertLessThanOrEqual(CrewLine.width(bottom(columns)), columns - 9) }
+        XCTAssertTrue(bottom(74).contains("  │  ") && bottom(74).contains("━━━━━━━━━━"))
+        XCTAssertTrue(bottom(73).contains(" │ ") && !bottom(73).contains("  │  ") && bottom(73).contains("━━━━━━━━ ") && !bottom(73).contains("━━━━━━━━━"))
+        XCTAssertTrue(lines(67)[0].contains("220k/1.0m") && bottom(67).contains("━━━━━━ ") && !bottom(67).contains("━━━━━━━"))
+        XCTAssertFalse(lines(63)[0].contains("220k")); XCTAssertTrue(bottom(63).contains("━━━━ ") && !bottom(63).contains("━━━━━"))
+        for columns in [110, 74, 73, 68, 67, 64, 63, 60] {
+            for newFont in [false, true] {
+                XCTAssertTrue(lines(columns, newFont: newFont).allSatisfy { CrewLine.width($0) <= columns - 9 }, "\(columns)")
+            }
+        }
         XCTAssertTrue(bottom(40).contains("━━━━ ") && !bottom(40).contains("━━━━━"))
     }
 
@@ -65,16 +102,20 @@ final class CrewLineTests: XCTestCase {
 
     func testMissingPiecesAreSkipped() {
         input["rate_limits"] = nil
-        let ctxOnly = lines(98)
-        XCTAssertEqual(ctxOnly.count, 2)
-        XCTAssertTrue(ctxOnly[1].hasPrefix("context") && !ctxOnly[1].contains("5h") && !ctxOnly[1].contains("7d"))
+        XCTAssertEqual(lines(98), ["\u{3F015}  Opus 5.5 · Max 20x" + context(false)])
         let empty = plain(CrewLine.status([:], columns: 98, plan: nil, look: LeadLook(), now: now))
         XCTAssertEqual(empty, "\u{3F015}")
     }
 
     func testPlanName() {
-        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["organizationType": "claude_max", "organizationRateLimitTier": "default_claude_max_20x"]]), "Max 20x")
+        // Without the plan's own name, the older fields under the names of 30 October 2026.
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["organizationType": "claude_max", "organizationRateLimitTier": "default_claude_max_20x"]]), "Ultra")
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["organizationType": "claude_max", "organizationRateLimitTier": "default_claude_max_5x"]]), "Max")
         XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["organizationType": "claude_pro"]]), "Pro")
+        // Since Ultra, the plan's own name: the older fields still say Max 20x.
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["planDisplayName": "Ultra", "organizationType": "claude_max", "organizationRateLimitTier": "default_claude_max_20x"]]), "Ultra")
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["planDisplayName": " \u{1B}[31m\n", "organizationType": "claude_pro"]]), "[31m")
+        XCTAssertEqual(CrewLine.plan(fromClaudeJSON: ["oauthAccount": ["planDisplayName": "", "organizationType": "claude_pro"]]), "Pro")
         XCTAssertNil(CrewLine.plan(fromClaudeJSON: nil)); XCTAssertNil(CrewLine.plan(fromClaudeJSON: ["oauthAccount": [:]]))
     }
 
@@ -108,6 +149,22 @@ final class CrewLineTests: XCTestCase {
         XCTAssertEqual((try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any])["id"] as? String, "a1")
     }
 
+    /// With the font that has them, the folder and branch wear the panel's marks, and a worktree's
+    /// branch the panel's worktree mark after it.
+    func testThePlaceWearsThePanelsMarks() {
+        let (folder, branch, worktree) = (CrewFont.Mark.folder.character, CrewFont.Mark.branch.character, CrewFont.Mark.worktree.character)
+        func place(_ worktreeFolder: Bool, branch name: String = "main") -> String {
+            let line = CrewLine.rows(["tasks": [task()], "columns": 100], now: now, branch: { _ in name },
+                                     newFont: true, worktree: { _ in worktreeFolder })[0]
+            let json = try! JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+            return plain(json["content"] as! String).components(separatedBy: "\n")[1]
+        }
+        XCTAssertEqual(place(false), "    " + folder + "agents-visualizer  " + branch + "main")
+        XCTAssertEqual(place(true), "    " + folder + "agents-visualizer  " + branch + "main" + worktree)
+        // No branch, no branch mark and no worktree mark, as in the panel.
+        XCTAssertEqual(place(true, branch: ""), "    " + folder + "agents-visualizer")
+    }
+
     func testTimeKeepsItsSecondsLikeClaudeCode() {
         XCTAssertEqual(CrewLine.elapsed(45.9), "45s")
         XCTAssertEqual(CrewLine.elapsed(600), "10m 0s")
@@ -137,12 +194,45 @@ final class CrewLineTests: XCTestCase {
         }
     }
 
-    func testPastEightLiveAgentsEachRowIsOneLine() {
-        XCTAssertTrue(content(Array(repeating: task(), count: 9)).allSatisfy { !$0.contains("\n") })
-        XCTAssertTrue(content(Array(repeating: task(), count: 8)).allSatisfy { $0.contains("\n") })
-        // As in the app, finished agents do not count.
-        let mixed = Array(repeating: task(), count: 7) + Array(repeating: task(["status": "completed"]), count: 2)
-        XCTAssertTrue(content(mixed).allSatisfy { $0.contains("\n") })
+    func testFromThreeAgentsEachRowIsOneLine() {
+        XCTAssertTrue(content(Array(repeating: task(), count: 3)).allSatisfy { !$0.contains("\n") })
+        XCTAssertTrue(content(Array(repeating: task(), count: 2)).allSatisfy { $0.contains("\n") })
+        // Finished agents count too: their rows take room all the same.
+        let mixed = [task(), task(["status": "completed"]), task(["status": "completed"])]
+        XCTAssertTrue(content(mixed).allSatisfy { !$0.contains("\n") })
+    }
+
+    func testOnOneLineTheStepFollowsTheTitle() {
+        let tasks = [task(), task(), task(["status": "completed"])]
+        let rows = CrewLine.rows(["tasks": tasks, "columns": 100], now: now, branch: { _ in "main" }, step: { _ in "Read MascotView.swift" })
+            .map { plain((try! JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any])["content"] as! String) }
+        XCTAssertEqual(rows[0], "\u{3F003}  Find the login code · Read MascotView.swift  4m 32s")
+        // Claude Code's label stands in where the transcript says nothing; a finished row has no step.
+        XCTAssertTrue(plain(content(tasks)[0]).contains("Find the login code · Read login.ts  "))
+        XCTAssertFalse(rows[2].contains("Read"))
+        // Short of room, the title gives up its half first, so the step still shows.
+        let narrow = CrewLine.rows(["tasks": [task(["description": String(repeating: "x", count: 80)]), task(), task()], "columns": 60],
+                                   now: now, branch: { _ in "main" }, step: { _ in "Read MascotView.swift" })[0]
+        XCTAssertTrue(plain((try! JSONSerialization.jsonObject(with: Data(narrow.utf8)) as! [String: Any])["content"] as! String).contains("· Read Mascot"))
+    }
+
+    func testOnOneLineTheModelShowsOnlyWhenTheAgentsDiffer() {
+        XCTAssertTrue(content([task(), task(), task()]).allSatisfy { !plain($0).contains("Opus") })
+        let mixed = content([task(), task(), task(["model": "claude-haiku-5-5"])]).map(plain)
+        XCTAssertTrue(mixed[0].hasSuffix("  Opus 5.5") && mixed[2].hasSuffix("  Haiku 5.5"), "\(mixed)")
+        // With room for more lines, the model stays.
+        XCTAssertTrue(plain(content([task(), task()])[0]).contains("  Opus 5.5"))
+    }
+
+    func testTheStepLineIsTheTranscriptsLastStep() {
+        let row = CrewLine.rows(["tasks": [task()], "columns": 100], now: now, branch: { _ in "main" }, step: { _ in "Grep coffee" })[0]
+        XCTAssertTrue(plain(row).contains("> Grep coffee"))
+    }
+
+    func testAFinishedRowIsOneLine() {
+        let rows = content([task(), task(["status": "completed"])])
+        XCTAssertTrue(rows[0].contains("\n"))
+        XCTAssertFalse(rows[1].contains("\n"))
     }
 
     func testOtherTypesWearAShirtFromThePool() {
@@ -237,34 +327,33 @@ final class CrewLineTests: XCTestCase {
 
     // A session the app has given no lead yet: nobody has sat down, and the bar's mug waits.
     func testNoLookShowsTheMugOnStandby() {
-        XCTAssertEqual(top(look: nil), CrewFont.Picture.mug.character + "  Opus 5.5 · Max 20x · On standby")
-        XCTAssertEqual(top(look: nil, plan: nil), CrewFont.Picture.mug.character + "  Opus 5.5 · On standby")
+        XCTAssertEqual(top(look: nil), CrewFont.Picture.mug.character + "  Opus 5.5 · On standby" + context(true))
         input["model"] = nil
-        XCTAssertEqual(top(look: nil, plan: nil), CrewFont.Picture.mug.character + "  On standby")
+        XCTAssertEqual(top(look: nil, plan: nil), CrewFont.Picture.mug.character + "  On standby" + context(true))
     }
 
     // A limit run out sends the crew off, as on the bar: fishing for the 5 hours, the van for the week.
     func testARunOutLimitSendsTheCrewOff() {
         input["rate_limits"] = ["five_hour": ["used_percentage": 100.0, "resets_at": now.timeIntervalSince1970 + 600],
                                 "seven_day": ["used_percentage": 70.0, "resets_at": now.timeIntervalSince1970 + 226_830]]
-        XCTAssertEqual(top(), CrewFont.Picture.fish.character + "  Opus 5.5 · Max 20x · Gone fishin\u{2019}")
-        XCTAssertEqual(top(look: nil), CrewFont.Picture.fish.character + "  Opus 5.5 · Max 20x · Gone fishin\u{2019}")
+        XCTAssertEqual(top(), CrewFont.Picture.fish.character + "  Opus 5.5 · Gone fishin\u{2019}" + context(true))
+        XCTAssertEqual(top(look: nil), CrewFont.Picture.fish.character + "  Opus 5.5 · Gone fishin\u{2019}" + context(true))
         // Both out: the one back last.
         input["rate_limits"] = ["five_hour": ["used_percentage": 100.0, "resets_at": now.timeIntervalSince1970 + 600],
                                 "seven_day": ["used_percentage": 100.0, "resets_at": now.timeIntervalSince1970 + 226_830]]
-        XCTAssertEqual(top(), CrewFont.Picture.van.character + "  Opus 5.5 · Max 20x · On vacation")
+        XCTAssertEqual(top(), CrewFont.Picture.van.character + "  Opus 5.5 · On vacation" + context(true))
         // Someone works on past the limit: the face stays.
-        XCTAssertEqual(top(atWork: true), "\u{3F015}  Opus 5.5 · Max 20x")
+        XCTAssertEqual(top(atWork: true), "\u{3F015}  Opus 5.5" + context(true))
         // Past its reset it is back, whatever the last numbers said.
         input["rate_limits"] = ["five_hour": ["used_percentage": 100.0, "resets_at": now.timeIntervalSince1970 - 1]]
-        XCTAssertEqual(top(), "\u{3F015}  Opus 5.5 · Max 20x")
+        XCTAssertEqual(top(), "\u{3F015}  Opus 5.5" + context(true))
     }
 
     // A terminal that has not seen the new font gets faces only, Sunny where there is no look.
     func testAnOldFontGetsFacesAndNoWords() {
-        XCTAssertEqual(top(look: nil, newFont: false), "\u{3F015}  Opus 5.5 · Max 20x")
+        XCTAssertEqual(top(look: nil, newFont: false), "\u{3F015}  Opus 5.5" + context(false))
         input["rate_limits"] = ["seven_day": ["used_percentage": 100.0, "resets_at": now.timeIntervalSince1970 + 600]]
-        XCTAssertEqual(top(look: LeadLook(face: 3, hair: 5, shirt: 6), newFont: false), "\u{3F0BC}  Opus 5.5 · Max 20x")
+        XCTAssertEqual(top(look: LeadLook(face: 3, hair: 5, shirt: 6), newFont: false), "\u{3F0BC}  Opus 5.5" + context(false))
     }
 
     // The lead and each working sub-agent hold what the notch has them hold.
@@ -298,6 +387,26 @@ final class CrewLineTests: XCTestCase {
         // A long file is read from its end, a line cut in half at the front left out.
         XCTAssertEqual(try after(String(repeating: "x", count: Int(CrewLine.tail)), call), .reading)
         XCTAssertNil(CrewLine.activity(transcript: file.appendingPathExtension("missing"), now: then))
+    }
+
+    // A row names the call still open, not one already answered; with none open, where it is headed.
+    func testARowSaysTheCallStillOpen() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("crew-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let at = "2026-10-12T02:00:05.000Z", then = Date(timeIntervalSince1970: 1_791_684_010)
+        let calls = #"{"type":"assistant","timestamp":"\#(at)","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/a/login.ts"}},{"type":"tool_use","id":"t2","name":"Grep","input":{"pattern":"session"}}]}}"#
+        func result(_ id: String) -> String {
+            #"{"type":"user","timestamp":"\#(at)","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"\#(id)","content":"ok"}]}}"#
+        }
+        func doing(_ lines: String...) throws -> String? {
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+            return CrewLine.openTurn(transcript: file, now: then).map(CrewLine.doing)
+        }
+        XCTAssertEqual(try doing(calls), "Grep session")
+        XCTAssertEqual(try doing(calls, result("t2")), "Read login.ts")
+        XCTAssertEqual(try doing(calls, result("t2"), result("t1")), "Thinking · after Grep session")
+        let thought = #"{"type":"assistant","timestamp":"\#(at)","message":{"content":[{"type":"thinking","thinking":"Login looks fine, so the bug is in the session.","signature":"s"}]}}"#
+        XCTAssertEqual(try doing(calls, result("t2"), result("t1"), thought), "Login looks fine, so the bug is in the session.")
     }
 
     func testSubAgentTranscriptsAreFoundByTheirRowID() throws {

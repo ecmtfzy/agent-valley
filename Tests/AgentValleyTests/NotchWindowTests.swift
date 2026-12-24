@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import AppKit
 import SwiftUI
 import XCTest
@@ -69,7 +70,7 @@ final class NotchWindowTests: XCTestCase {
     // about the bar says what the rule above does, and where on that display the bar is.
     func testTheLegendSaysWhichDisplayTheBarIsOn() {
         // One sentence since 2026-10-15, with the same answer, and since issue #1 the way to change it.
-        XCTAssertEqual(Format.displayCaption, "The bar is on the display with a notch, or on your main display when there is none, unless you pick one under Display in the settings.")
+        XCTAssertEqual(Format.displayCaption, "The bar is on the display with a notch, or your main one, unless you pick another under Display in the settings.")
         // A notched display beside a second one: the bar is on the notched one, whichever is the main display.
         XCTAssertEqual(NotchGeometry.screenIndex(notchHeights: [0, 38]), 1)
         XCTAssertEqual(NotchGeometry.screenIndex(notchHeights: [38, 0]), 0)
@@ -99,6 +100,21 @@ final class NotchWindowTests: XCTestCase {
         XCTAssertTrue(path.contains(CGPoint(x: 360, y: 100)))
         // The corners at the bottom stay round.
         XCTAssertFalse(path.contains(CGPoint(x: 101, y: 199)))
+    }
+
+    func testAnIslandShapeCanFloat() {
+        // No shoulders: all four corners are round, the top ones with radius `top`.
+        let path = IslandShape(radius: 14, shoulder: 0, top: 14).path(in: CGRect(x: 0, y: 0, width: 198, height: 28))
+        XCTAssertFalse(path.contains(CGPoint(x: 1, y: 1)))
+        XCTAssertFalse(path.contains(CGPoint(x: 197, y: 1)))
+        XCTAssertTrue(path.contains(CGPoint(x: 99, y: 1)))
+        XCTAssertTrue(path.contains(CGPoint(x: 14, y: 14)))
+        // Without `top` the shape is the same as before: the flare is still there.
+        let flared = IslandShape(radius: 10, shoulder: 6).path(in: CGRect(x: 0, y: 0, width: 198, height: 28))
+        XCTAssertEqual(flared.boundingRect, CGRect(x: -6, y: 0, width: 210, height: 28))
+        XCTAssertTrue(flared.contains(CGPoint(x: -3, y: 1)))
+        XCTAssertFalse(flared.contains(CGPoint(x: -7, y: 1)))
+        XCTAssertFalse(flared.contains(CGPoint(x: 1, y: 27)))
     }
 
     // The list grows before the window does: the window is sized a turn later. For that turn the
@@ -427,16 +443,19 @@ final class NotchWindowTests: XCTestCase {
         panel.takesKeys = true
         var times: [Date] = []
         panel.onKey = { _, at in times.append(at) }
-        let uptime = ProcessInfo.processInfo.systemUptime
+        // Read together, and every time below is measured from them, not from the moment it is
+        // checked: a Mac busy drawing for another app once read -3.57 s for -2 (2026-12-03).
+        let uptime = ProcessInfo.processInfo.systemUptime, start = Date()
         func press(at timestamp: TimeInterval) {
             _ = panel.performKeyEquivalent(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: timestamp, windowNumber: panel.windowNumber,
                                                                  context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
         }
         press(at: uptime - 2)
-        XCTAssertEqual(times[0].timeIntervalSinceNow, -2, accuracy: 0.5)
-        // A time ahead of the clock is not believed.
+        XCTAssertEqual(times[0].timeIntervalSince(start), -2, accuracy: 0.5)
+        // A time ahead of the clock is not believed: the key is timed as it is handled.
+        let before = Date()
         press(at: uptime + 60)
-        XCTAssertEqual(times[1].timeIntervalSinceNow, 0, accuracy: 0.5)
+        XCTAssertTrue((before...Date()).contains(times[1]), "\(times[1]) not between \(before) and now")
         let now = Date(timeIntervalSince1970: 1000)
         XCTAssertEqual(NotchPanel.when(40, now: now, uptime: 42), now.addingTimeInterval(-2))
         XCTAssertEqual(NotchPanel.when(50, now: now, uptime: 42), now)
@@ -543,7 +562,7 @@ final class NotchWindowTests: XCTestCase {
     // page does, so a pointer that strayed finds it again.
     func testHistoryIsAPageOfThePanel() {
         let state = NotchState()
-        state.showingLegend = true
+        state.toggleLegend()
         state.historyPick.project = "shop-web"
         state.openHistory()
         XCTAssertTrue(state.showingHistory)
@@ -563,7 +582,7 @@ final class NotchWindowTests: XCTestCase {
         state.toggleLegend()
         XCTAssertTrue(state.showingLegend)
         XCTAssertFalse(state.showingHistory)
-        XCTAssertFalse(state.showingPage)
+        XCTAssertTrue(state.showingPage)
         state.openHistory()
         state.toggleHistory()
         XCTAssertFalse(state.showingHistory)
@@ -575,6 +594,75 @@ final class NotchWindowTests: XCTestCase {
         state.tokenUse(true)
         XCTAssertTrue(state.showingHistory)
         state.tokenUse(false)
+        XCTAssertFalse(state.showingHistory)
+    }
+
+    // The Library stands where the list was, as History does: one page at a time, the legend goes
+    // as it opens, and it opens afresh on its shelves. The shelf picked stays while the page does.
+    func testLibraryIsAPageOfThePanel() {
+        let state = NotchState()
+        state.toggleLegend()
+        state.libraryShelf = "shop-web"
+        state.toggleLibrary()
+        XCTAssertTrue(state.showingLibrary)
+        XCTAssertTrue(state.showingPage)
+        XCTAssertFalse(state.showingLegend)
+        XCTAssertNil(state.libraryShelf)
+        state.libraryShelf = "api"
+        state.showingSettings = true
+        XCTAssertFalse(state.showingLibrary)
+        XCTAssertTrue(state.showingPage)
+        state.toggleLibrary()
+        XCTAssertTrue(state.showingLibrary)
+        XCTAssertFalse(state.showingSettings)
+        XCTAssertNil(state.libraryShelf)
+        state.toggleLegend()
+        XCTAssertTrue(state.showingLegend)
+        XCTAssertFalse(state.showingLibrary)
+        XCTAssertTrue(state.showingPage)
+        state.toggleLibrary()
+        state.libraryShelf = "api"
+        state.toggleLibrary()
+        XCTAssertFalse(state.showingLibrary)
+        XCTAssertFalse(state.showingPage)
+    }
+
+    // History and the Library share the list's place: opening either puts the other away.
+    func testLibraryAndHistoryPutEachOtherAway() {
+        let state = NotchState()
+        state.toggleLibrary()
+        state.openHistory()
+        XCTAssertTrue(state.showingHistory)
+        XCTAssertFalse(state.showingLibrary)
+        state.toggleLibrary()
+        XCTAssertTrue(state.showingLibrary)
+        XCTAssertFalse(state.showingHistory)
+        XCTAssertTrue(state.showingPage)
+    }
+
+    // The Library has a database of its own, open whatever the Token use switch says: turning
+    // it off takes History away, never the books.
+    func testTokenUseOffKeepsTheLibrary() {
+        let state = NotchState()
+        state.toggleLibrary()
+        state.tokenUse(false)
+        XCTAssertTrue(state.showingLibrary)
+    }
+
+    // Once the panel has stayed shut, or the shortcut walks the sessions, the pages go, the
+    // Library with History and the settings: the next opening is the agents.
+    func testClosingThePanelPutsTheLibraryAway() {
+        let state = NotchState()
+        state.toggleLibrary()
+        state.libraryShelf = "api"
+        state.putPagesAway()
+        XCTAssertFalse(state.showingLibrary)
+        XCTAssertFalse(state.showingPage)
+        state.showingSettings = true
+        state.putPagesAway()
+        XCTAssertFalse(state.showingSettings)
+        state.openHistory()
+        state.putPagesAway()
         XCTAssertFalse(state.showingHistory)
     }
 
@@ -618,10 +706,11 @@ final class NotchWindowTests: XCTestCase {
 
     // Five pages since 2026-10-21, the way a Mac app's settings are split: two had grown long,
     // a page of fifteen rows. The first is the general one, and the page last read is the one
-    // found again, until the app quits.
-    func testTheSettingsOpenOnGeneralAndAreFivePages() {
+    // found again, until the app quits. The legend is the sixth since 2026-10-30: its own
+    // button made one too many at the top of the panel.
+    func testTheSettingsOpenOnGeneralAndAreSixPages() {
         XCTAssertEqual(NotchState().settingsTab, .general)
-        XCTAssertEqual(SettingsTab.allCases.map(\.label), ["General", "Sounds", "Shortcuts", "Claude Code", "About"])
+        XCTAssertEqual(SettingsTab.allCases.map(\.label), ["General", "Claude Code", "Sounds", "Shortcuts", "Symbols", "About"])
     }
 
     // The legend is three short pages. The pointer finds the page it last read. The key that is
@@ -660,33 +749,24 @@ final class NotchWindowTests: XCTestCase {
         XCTAssertEqual(ScrollTarget.clearOfBand(viewport: 20).y, 1)
     }
 
-    // With the legend up, the gear opened the settings over it and left it standing. Back
-    // from the settings there was the legend, with a second "← Agents" of its own to press:
-    // five of thirteen testers pressed twice to get back to the agents.
-    func testOpeningTheSettingsPutsTheLegendAway() {
+    // The legend is the Symbols page of the settings: one press back is the agents, and from
+    // another page of the settings its key turns to it.
+    func testTheLegendIsTheSymbolsPageOfTheSettings() {
         let state = NotchState()
         state.toggleLegend()
-        state.showingSettings.toggle()
         XCTAssertTrue(state.showingSettings)
-        XCTAssertFalse(state.showingLegend)
+        XCTAssertEqual(state.settingsTab, .symbols)
+        XCTAssertTrue(state.showingPage)
         state.showingSettings = false
         XCTAssertFalse(state.showingLegend, "one press back is the agents")
-        // The legend's own way out is untouched, and so is its page.
-        state.legendTab = .bar
-        state.toggleLegend()
-        XCTAssertTrue(state.showingLegend)
-        state.showingSettings = false
-        XCTAssertTrue(state.showingLegend)
-        XCTAssertEqual(state.legendTab, .bar)
-    }
-
-    // From the settings the legend is shown, whatever it was left at, and the settings go.
-    func testFromTheSettingsTheLegendIsShown() {
-        let state = NotchState()
-        state.showingLegend = true
+        state.settingsTab = .sounds
         state.showingSettings = true
+        XCTAssertFalse(state.showingLegend)
         state.toggleLegend()
         XCTAssertTrue(state.showingLegend)
-        XCTAssertFalse(state.showingSettings)
+        XCTAssertTrue(state.showingSettings)
+        // History over it: the legend goes with the settings.
+        state.openHistory()
+        XCTAssertFalse(state.showingLegend)
     }
 }

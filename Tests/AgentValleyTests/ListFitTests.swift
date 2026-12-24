@@ -1,3 +1,4 @@
+import AgentValleyCrew
 import XCTest
 @testable import AgentValley
 
@@ -64,6 +65,29 @@ final class ListFitTests: XCTestCase {
         XCTAssertEqual(ListFit.requestHeight(.question(text: "", header: "", options: [option, option, option]), hidden: true), permission)
     }
 
+    func testAnOpenAskedBoxIsCountedInTheCard() {
+        let card = card(main: .working, agents: [.working])
+        let shut = ListFit.fullHeight(card, header: false, requests: { _ in [] }, settled: { _ in 0 }, hintRow: nil, showingDone: false, oneLineAgents: false)
+        let open = ListFit.fullHeight(card, header: false, requests: { _ in [] }, settled: { _ in 0 }, hintRow: nil, showingDone: false, oneLineAgents: false, asked: [card.agents[0].id])
+        XCTAssertEqual(open - shut, ListFit.askedBox)
+    }
+
+    func testHandBackBoxesStayAndDoneLinesFold() {
+        let c = card(main: .working, agents: [.done, .done, .done])
+        let first = c.agents[0].id
+        let h = { (shown: Bool, boxes: [String], reading: Set<String>) in
+            ListFit.fullHeight(c, header: false, requests: { _ in [] }, settled: { _ in 0 }, hintRow: nil, showingDone: shown, oneLineAgents: false,
+                               boxes: boxes, reading: reading) }
+        let envelope = h(false, [], [])
+        XCTAssertEqual(h(true, [first], []) - envelope, ListFit.handBackBox + 2 * ListFit.agentLine)
+        XCTAssertEqual(h(true, [first], [first]) - envelope, ListFit.readAllBox + 2 * ListFit.agentLine)
+        // Shut, the book holds them all.
+        XCTAssertEqual(h(false, [first], []) - envelope, 0)
+        XCTAssertEqual(h(true, [], []) - envelope, 3 * ListFit.agentLine)
+        // Read whole, it is one scroll of what it was asked and what came back, not two.
+        XCTAssertLessThan(ListFit.readAllBox, HandBackBox.maxHeight + AskedBox.maxHeight)
+    }
+
     func testTheQuietHintTakesALine() {
         let c = card(main: .working, agents: [.quiet])
         let h = { (hint: String?) in
@@ -109,6 +133,44 @@ final class ListFitTests: XCTestCase {
         XCTAssertEqual(h(2) - h(1), h(3) - h(2))
         XCTAssertEqual(h(4), h(5))     // three lines and "+N more"
         XCTAssertEqual(h(4) - h(3), h(3) - h(2))
+    }
+
+    private func tasks(_ statuses: String) -> [TaskItem] {
+        statuses.enumerated().map { n, c in
+            TaskItem(id: "\(n)", subject: "t\(n)", status: c == "d" ? "completed" : c == "w" ? "in_progress" : "pending")
+        }
+    }
+
+    func testTaskLinesShowAShortListWholeAndALongOneFromWhereItStands() {
+        XCTAssertNil(TaskLines(tasks("")))
+        // All done: Claude Code puts the list away, and so does the card.
+        XCTAssertNil(TaskLines(tasks("ddd")))
+        let short = TaskLines(tasks("ddwpp"))
+        XCTAssertEqual(short?.shown.map(\.subject), ["t0", "t1", "t2", "t3", "t4"])
+        XCTAssertEqual(short?.folded, 0)
+        // Seven: the two done fold to a line, three of the five left show, and "+2 more".
+        let long = TaskLines(tasks("ddwpppp"))
+        XCTAssertEqual(long?.folded, 2)
+        XCTAssertEqual(long?.shown.map(\.subject), ["t2", "t3", "t4"])
+        XCTAssertEqual(long?.more, 2)
+        XCTAssertEqual(long?.lines, TaskLines.most)
+        XCTAssertEqual(TaskLines(tasks("wppppp"))?.lines, TaskLines.most)
+        XCTAssertEqual(TaskLines(tasks("ddddddwp"))?.lines, 3)
+    }
+
+    func testTaskLinesTakeRoomOnTheLeadsCardUnlessItWaitsOnThePerson() {
+        let h = { (statuses: String, main: AgentStatus) -> CGFloat in
+            var info = AgentInfo()
+            info.lastStep = "Reading files"
+            info.tasks = self.tasks(statuses)
+            let c = SessionCard(id: "s", project: "p", branch: "", main: AgentRow(id: "m", info: info, status: main, elapsed: 0),
+                                agents: [], startedAt: Date(timeIntervalSince1970: 0))
+            return ListFit.fullHeight(c, header: false, requests: { _ in [] }, settled: { _ in 0 }, hintRow: nil, showingDone: false, oneLineAgents: false)
+        }
+        XCTAssertGreaterThan(h("wp", .working), h("", .working))
+        XCTAssertEqual(h("wpp", .working) - h("wp", .working), h("wp", .working) - h("w", .working))
+        XCTAssertEqual(h("ddd", .working), h("", .working))
+        XCTAssertEqual(h("wp", .needsYou), h("", .needsYou))
     }
 
     func testRowHeightCountsTheHeader() {
